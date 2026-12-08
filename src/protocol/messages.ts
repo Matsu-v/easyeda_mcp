@@ -30,7 +30,7 @@ export type BridgeResponder = {
 
 export type EditorStatus = {
   connected: boolean;
-  connectionState?: "disconnected" | "connecting" | "connected" | "blocked";
+  connectionState?: "disconnected" | "connecting" | "connected" | "blocked" | "port-in-use";
   extensionVersion?: string;
   /**
    * Id of the extension instance (one per extension load). Re-importing the extension in EasyEDA Pro can leave
