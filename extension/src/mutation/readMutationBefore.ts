@@ -38,12 +38,16 @@ export async function readMutationBefore(record: MutationRecord, api: () => Easy
     if (op.entity === "copperZone" || op.entity === "keepout") {
       if (op.action === "create") return { exists: false };
       if (op.entity === "copperZone") {
+        // Same reads and fields as preparePcbCopperKeepoutMutation, so an unchanged board compares equal.
         const { zones } = await fetchPcbCopperZones(eda, {
           primitiveId: op.action === "rebuild" ? undefined : op.zoneId,
-          limit: op.action === "rebuild" ? 100 : 1
+          limit: op.action === "rebuild" ? 500 : 1
         });
         if (op.action === "rebuild")
-          return { totalZones: zones.length, zones: zones.map((z) => ({ id: z.primitiveId, net: z.net })) };
+          return {
+            totalZones: zones.length,
+            zones: zones.map((z) => ({ id: z.primitiveId, net: z.net, kind: z.kind, isPoured: z.isPoured }))
+          };
         return project(zones[0]);
       }
       return project((await fetchPcbKeepouts(eda, { primitiveId: op.keepoutId, limit: 1 })).keepouts[0]);

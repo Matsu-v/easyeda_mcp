@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createActionHandlers } from "../handlers/actionHandlers.js";
 import { extensionMutations } from "./mutationManager.js";
 import {
   executePcbCopperKeepoutMutation,
@@ -863,6 +864,53 @@ describe("pcbCopperKeepoutMutations", () => {
       const layerRes = await executePcbCopperKeepoutMutation(() => api as any, layer.operation);
       expect(api.pcb_PrimitivePour.rebuildCopperRegionsByLayer).toHaveBeenCalledWith(15);
       expect(layerRes.readback).toMatchObject({ layer: 15, pouredCount: 1 });
+    });
+
+    it("confirms pour create, modify, refill and delete through confirmedAction against a fresh baseline", async () => {
+      // confirmedAction re-reads the baseline under the execution lock (readMutationBefore); it must read the same
+      // fields this module stored at prepare, or every confirm would be refused as stale.
+      const api = createNativeApi();
+      const handlers = createActionHandlers(() => api as any, {} as any);
+      const confirm = async (params: Record<string, unknown>) => {
+        const preview = await preparePcbCopperKeepoutMutation(() => api as any, params);
+        return handlers.confirmedAction({
+          action: "mutation",
+          params: { mutationId: preview.mutationId },
+          confirmation: preview.confirmation
+        });
+      };
+
+      const created = await confirm({ entity: "copperZone", action: "create", net: "SW1", layer: 1, points: swOutline });
+      expect(created).toMatchObject({ status: "applied" });
+      const newId = api.state.pours.at(-1)!.getState_PrimitiveId();
+
+      await expect(
+        confirm({ entity: "copperZone", action: "modify", zoneId: newId, properties: { fillType: "45grid" } })
+      ).resolves.toMatchObject({ status: "applied" });
+      await expect(confirm({ entity: "copperZone", action: "rebuild" })).resolves.toMatchObject({ status: "applied" });
+      await expect(confirm({ entity: "copperZone", action: "rebuild", layer: "Inner1" })).resolves.toMatchObject({
+        status: "applied"
+      });
+      await expect(confirm({ entity: "copperZone", action: "delete", zoneId: newId })).resolves.toMatchObject({
+        status: "applied"
+      });
+    });
+
+    it("blocks a confirmed pour refill when the pours changed after the preview", async () => {
+      const api = createNativeApi();
+      const preview = await preparePcbCopperKeepoutMutation(() => api as any, {
+        entity: "copperZone",
+        action: "rebuild"
+      });
+      api.state.pours.pop();
+      await expect(
+        createActionHandlers(() => api as any, {} as any).confirmedAction({
+          action: "mutation",
+          params: { mutationId: preview.mutationId },
+          confirmation: preview.confirmation
+        })
+      ).rejects.toMatchObject({ code: "stale_mutation" });
+      expect(api.pcb_PrimitivePour.rebuildAllCopperRegions).not.toHaveBeenCalled();
     });
 
     it("refuses to refill a static fill", async () => {
