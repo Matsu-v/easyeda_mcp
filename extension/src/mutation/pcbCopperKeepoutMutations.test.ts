@@ -880,7 +880,13 @@ describe("pcbCopperKeepoutMutations", () => {
         });
       };
 
-      const created = await confirm({ entity: "copperZone", action: "create", net: "SW1", layer: 1, points: swOutline });
+      const created = await confirm({
+        entity: "copperZone",
+        action: "create",
+        net: "SW1",
+        layer: 1,
+        points: swOutline
+      });
       expect(created).toMatchObject({ status: "applied" });
       const newId = api.state.pours.at(-1)!.getState_PrimitiveId();
 

@@ -4,7 +4,26 @@ All notable changes to the EasyEDA Pro MCP server and browser extension are docu
 
 For packaged `.eext` and `.mcpb` downloads and checksums, see [GitHub Releases](https://github.com/VLab-Software/easyeda_mcp/releases).
 
-## Unreleased (Extension `0.5.7`)
+## Unreleased (Extension `0.5.8`)
+
+### Merged from community forks
+
+Thanks to [CDO-Robotics](https://github.com/CDO-Robotics/easyeda_mcp) (branch `fix/bridge-port-in-use`, upstream issue #57) and [H1M4W4R1](https://github.com/H1M4W4R1/easyeda_mcp) (Patryk Pastuszka, `master` of 13-14 Dec). Where a fork and this branch changed the same PCB code, this branch's version is kept because it was verified on a live board: track/via creation, verbose DRC, and copper pours.
+
+- fix(bridge) (CDO-Robotics): a second MCP client no longer makes the server exit with "Connection closed" when port 8765 is in use. An instance that finds the port held by another instance of this server relays its calls through it (`/easyeda-mcp/info`, `/easyeda-mcp/peer`), mirrors its status, keeps the error types (unavailable, timeout, protocol, RPC) and takes over the port when the owner exits. If the port is held by something that cannot relay, `connectionState` is `port-in-use` and the bind is retried every 5 s (server change: needs a rebuild and restart)
+- fix(bridge): the relay keeps the stale-instance guard: the owner addresses the current extension instance and ignores stale ones, relayed answers carry the answering `instanceId` and `extensionVersion`, so `lastResponder` is right on every instance, and the "only a stale instance answered" error survives the relay
+- feat(schematic) (H1M4W4R1): `easyeda_run_schematic_erc` expands native ERC groups into individual errors and warnings with descriptions or known-rule explanations, rule codes and affected primitives, designators, pins, sheets and nets, and flags boolean-only SDK results instead of inventing a violation
+- feat(schematic) (H1M4W4R1): component-backed net ports are discovered and their net renamed where supported; net-port updates from the component tool go through the port adapter, unsupported edits are refused at prepare and updated values are verified on readback (#56)
+- fix(mutation) (H1M4W4R1): confirmed mutations re-read their baseline under the execution lock and query the active document again after the write; a stale preview is blocked without a write, and an uncertain outcome (including `readback_failed`) is reported as unknown and not replayed
+- fix(pcb): the copper refill baseline is re-read with the same fields and limit as its preview, so confirmed pour and plane refills are not refused as stale
+- fix(pcb) (H1M4W4R1): the board outline is read from layer 11 and straight native outline polylines are supported; `easyeda_get_board_outline`, routing net lengths (`netLengthUnit: "mm"`), airwires, placement and net reports, net classes, differential pairs, length groups and 3D inspection report mm, converted from the native mil. Component, pad, track, via and copper zone values stay native mil, and the tool descriptions now say which unit each tool uses
+- fix(pcb) (H1M4W4R1): routing completeness is `unknown` (`countsKnown: false`) when EasyEDA gives no connectivity evidence for a net; track length, segment counts and copper zones no longer count a net as routed
+- fix(pcb) (H1M4W4R1): external routing imports use the official positional `pcb_PrimitiveLine.create` / `pcb_PrimitiveVia.create` signatures (#58) and verify the returned ids on readback
+- fix(pcb): a via create that returns no id is matched by position, and a copper zone or keepout create without an id is no longer "verified" against an existing primitive
+- fix(extension) (H1M4W4R1): save goes through the active document's own API and a failed save is reported; file export sends only real File/Blob data and exports real project archives; navigation uses the schematic APIs on schematic canvases and reports native failures; the dispatcher refuses inherited handler names and non-object params; component lists read SDK getters; the legacy net-name API fallback works; missing schematic pin data is not reported as zero pins
+- not taken from H1M4W4R1: their track/via, DRC and copper pour changes (this branch's live-verified versions are kept, including the 0.5.7 pour create and plane refill), strict property verification after track/via modify, rejecting via `startLayer`/`endLayer` (this branch accepts them with a warning), and the README badge removal. From CDO-Robotics only `fix/bridge-port-in-use` is taken (its two code commits and its troubleshooting note), not the upstream HEA-skills docs it was based on, nor the rebranding commit
+
+### Copper pours, tracks, vias, DRC and stale instances (extension `0.5.2` to `0.5.7`)
 
 - fix(pcb): copper pour and fill create failed on every outline with `Cannot read properties of undefined (reading 'primitiveId')`. The EasyEDA Pro 4.1.101 canvas builds a region only from a closed path, and the bridge sent the ring without its closing vertex; the canvas error is swallowed by EasyEDA's window bridge and the pro-api 0.3.99 wrapper then fails on `undefined`. Outlines are now closed on their first vertex
 - fix(pcb): copper zone outlines are sent and read back in the same frame as tracks, pads and vias, without the Y flip: the EasyEDA Pro 4.1.126 code negates Y neither for `pcb_PrimitiveLine.create` nor for polygon sources, so the flip would have mirrored every pour across the X axis (and `easyeda_get_copper_zones` reported existing zones mirrored)
@@ -22,27 +41,6 @@ For packaged `.eext` and `.mcpb` downloads and checksums, see [GitHub Releases](
 - fix(pcb): copper zones now use the official EasyEDA Pro pour API (`pcb_PrimitivePour`, `pcb_PrimitivePoured`, `pcb_PrimitiveFill`, `pcb_MathPolygon`) to list, create, modify, delete and refill pours; the non-existent `pcb_PrimitiveCopperArea` stays only as a feature-detected fallback, and `pcb_PrimitiveRegion` is no longer used for copper zones
 - feat(pcb): `fillType` accepts `solid`, `90grid`/`hatched`, `45grid` and `fill` (static copper fill); pour options `pourName`, `pourPriority`, `preserveSilos`, `lineWidth`, `primitiveLock` and `rebuild` go in `properties`; rebuild can target one pour, one layer or the whole board
 - feat(extension): `easyeda_get_context` reports `pcb_PrimitivePour.*`, `pcb_PrimitiveFill.*`, `pcb_MathPolygon.createPolygon` and derived `copperZone.*` capabilities
-
-## Unreleased
-
-- Re-read mutation baselines under the execution lock and query the active document again after writes. Block stale previews and preserve uncertain write outcomes without replaying them.
-- Read component SDK getters when listing/searching native primitives. Fix the legacy PCB net-name API fallback.
-- Require returned primitive IDs and verify persisted properties for track/via writes and external imports; stop reusing existing copper zones or keepouts as evidence of creation.
-- Report routing completeness as unknown when native connectivity evidence is unavailable, including in net reports. Copper zones, segment counts and positive trace length no longer imply a fully connected net.
-- Reject unsupported via start/end layers and invalid dimensions before writing. Fix the extension's ES2020 typecheck.
-- Save the active document through its correct API and honor failed saves. Send only real File/Blob data to file export. Reject malformed RPC parameters and inherited handler names.
-- Navigate schematic canvases through schematic/editor APIs even when PCB APIs are also present, and honor native navigation failures.
-
-- Expand schematic ERC groups into individual violations with correct error/warning counts, native descriptions or known-rule explanations, and affected primitive, pin, sheet and net references. Explicitly flag missing detail/count data instead of inventing a violation for boolean-only SDK results.
-
-- Fix native positional argument order for PCB line and via creation, including external routing imports (#58).
-- Discover component-backed schematic net ports and rename their native net state when supported; reject unsupported edits during preparation and verify updated values on readback (#56).
-- Route net-port updates from the component tool through the port adapter instead of generic component modification.
-- Correct track, via and component-move tool descriptions to use native PCB mil units; use 10 mil track width and 24/12 mil via diameter/drill defaults.
-- Export real native project archives instead of fabricated metadata bundles, and await project metadata.
-- Request verbose native DRC, flatten grouped violations and reject incomplete checks.
-- Detect native pours and copper fills; resolve the board outline to layer 11 and support straight native outline polylines.
-- Do not report missing schematic pin data as zero pins, or unavailable schematic net enumeration as PCB-only nets.
 
 ## `1.4.1` (Extension `0.5.1`)
 
