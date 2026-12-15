@@ -132,6 +132,37 @@ export function detectMethodCapabilities(api: () => EasyEdaApi): Record<string, 
     "pcb_PrimitiveArc.getAll": Boolean(eda.pcb_PrimitiveArc?.getAll),
     "pcb_PrimitivePolyline.getAll": Boolean(eda.pcb_PrimitivePolyline?.getAll),
     "pcb_PrimitiveRegion.getAll": Boolean(eda.pcb_PrimitiveRegion?.getAll),
+    // Copper pours (official API: PCB_PrimitivePour / PCB_PrimitivePoured / PCB_PrimitiveFill / PCB_MathPolygon)
+    "pcb_PrimitivePour.getAll": Boolean(eda.pcb_PrimitivePour?.getAll),
+    "pcb_PrimitivePour.create": Boolean(eda.pcb_PrimitivePour?.create),
+    "pcb_PrimitivePour.modify": Boolean(eda.pcb_PrimitivePour?.modify),
+    "pcb_PrimitivePour.delete": Boolean(eda.pcb_PrimitivePour?.delete),
+    "pcb_PrimitivePour.rebuildCopperRegions": Boolean(eda.pcb_PrimitivePour?.rebuildCopperRegions),
+    "pcb_PrimitivePour.rebuildAllCopperRegions": Boolean(eda.pcb_PrimitivePour?.rebuildAllCopperRegions),
+    "pcb_PrimitivePour.rebuildCopperRegionsByLayer": Boolean(eda.pcb_PrimitivePour?.rebuildCopperRegionsByLayer),
+    "pcb_PrimitivePoured.getAll": Boolean(eda.pcb_PrimitivePoured?.getAll),
+    "pcb_PrimitiveFill.getAll": Boolean(eda.pcb_PrimitiveFill?.getAll),
+    "pcb_PrimitiveFill.create": Boolean(eda.pcb_PrimitiveFill?.create),
+    "pcb_PrimitiveFill.modify": Boolean(eda.pcb_PrimitiveFill?.modify),
+    "pcb_PrimitiveFill.delete": Boolean(eda.pcb_PrimitiveFill?.delete),
+    "pcb_MathPolygon.createPolygon": Boolean(eda.pcb_MathPolygon?.createPolygon),
+    // What easyeda_get_copper_zones / easyeda_prepare_copper_keepout (entity copperZone) can actually do here
+    "copperZone.list": Boolean(
+      eda.pcb_PrimitivePour?.getAll || eda.pcb_PrimitiveFill?.getAll || (eda as any).pcb_PrimitiveCopperArea?.getAll
+    ),
+    "copperZone.create": Boolean(
+      (eda.pcb_PrimitivePour?.create && eda.pcb_MathPolygon?.createPolygon) ||
+      (eda as any).pcb_PrimitiveCopperArea?.create
+    ),
+    "copperZone.modify": Boolean(eda.pcb_PrimitivePour?.modify || (eda as any).pcb_PrimitiveCopperArea?.modify),
+    "copperZone.delete": Boolean(eda.pcb_PrimitivePour?.delete || (eda as any).pcb_PrimitiveCopperArea?.delete),
+    "copperZone.rebuild": Boolean(
+      eda.pcb_PrimitivePour?.rebuildAllCopperRegions ||
+      eda.pcb_PrimitivePour?.rebuildCopperRegions ||
+      (eda.pcb_Document as any)?.rebuildAllCopperArea ||
+      (eda as any).pcb_PrimitiveCopperArea?.rebuildAll
+    ),
+    // Legacy probes: pcb_PrimitiveCopperArea is not part of the official EasyEDA Pro API, so these stay false there.
     "pcb_PrimitiveCopperArea.getAll": Boolean((eda as any).pcb_PrimitiveCopperArea?.getAll),
     "pcb_PrimitiveCopperArea.create": Boolean((eda as any).pcb_PrimitiveCopperArea?.create),
     "pcb_PrimitiveCopperArea.modify": Boolean((eda as any).pcb_PrimitiveCopperArea?.modify),

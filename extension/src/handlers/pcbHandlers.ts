@@ -10,6 +10,7 @@ import {
 } from "../helpers.js";
 import { assertDocumentTargetMatch, extractDocumentIdentity } from "../identity.js";
 import { getBoardOutlineSummary } from "../mutation/pcbOutlineMutations.js";
+import { COORDINATE_NOTE } from "../mutation/pcbCopperPour.js";
 import {
   fetchPcbCopperZones,
   fetchPcbKeepouts,
@@ -713,7 +714,7 @@ export function createPcbHandlers(api: () => EasyEdaApi): Record<string, RpcHand
       throw apiError("wrong_document", "Getting PCB copper zones requires an active PCB document.");
     }
 
-    const { total, count, zones } = await fetchPcbCopperZones(eda, {
+    const { total, count, zones, source } = await fetchPcbCopperZones(eda, {
       net: params.net,
       layer: params.layer,
       primitiveId: params.primitiveId ?? params.zoneId,
@@ -725,7 +726,13 @@ export function createPcbHandlers(api: () => EasyEdaApi): Record<string, RpcHand
       target: currentTarget,
       totalZones: total,
       count,
-      zones
+      zones,
+      source,
+      notes: [
+        COORDINATE_NOTE,
+        "kind 'pour' = copper pour (pcb_PrimitivePour, refilled by action 'rebuild'); kind 'fill' = static copper fill on a copper layer (pcb_PrimitiveFill).",
+        "Pour clearance is not a per-pour property in the EasyEDA Pro API; it comes from the DRC rule set."
+      ]
     };
   }
 

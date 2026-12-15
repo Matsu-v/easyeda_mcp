@@ -4,6 +4,12 @@ All notable changes to the EasyEDA Pro MCP server and browser extension are docu
 
 For packaged `.eext` and `.mcpb` downloads and checksums, see [GitHub Releases](https://github.com/VLab-Software/easyeda_mcp/releases).
 
+## Unreleased (Extension `0.5.2`)
+
+- fix(pcb): copper zones now use the official EasyEDA Pro pour API (`pcb_PrimitivePour`, `pcb_PrimitivePoured`, `pcb_PrimitiveFill`, `pcb_MathPolygon`) to list, create, modify, delete and refill pours; the non-existent `pcb_PrimitiveCopperArea` stays only as a feature-detected fallback, and `pcb_PrimitiveRegion` is no longer used for copper zones
+- feat(pcb): `fillType` accepts `solid`, `90grid`/`hatched`, `45grid` and `fill` (static copper fill); pour options `pourName`, `pourPriority`, `preserveSilos`, `lineWidth`, `primitiveLock` and `rebuild` go in `properties`; rebuild can target one pour, one layer or the whole board
+- feat(extension): `easyeda_get_context` reports `pcb_PrimitivePour.*`, `pcb_PrimitiveFill.*`, `pcb_MathPolygon.createPolygon` and derived `copperZone.*` capabilities
+
 ## `1.4.1` (Extension `0.5.1`)
 
 - feat: reconcile single-page snapshots with native Protel2 netlists

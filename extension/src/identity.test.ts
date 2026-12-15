@@ -88,4 +88,43 @@ describe("extension document identity and capabilities", () => {
     expect(caps["sch_Drc.check"]).toBe(false);
     expect(caps["sys_WebSocket.register"]).toBe(true);
   });
+
+  it("reports copper pour capability from the official pcb_PrimitivePour API", () => {
+    const fn = () => undefined;
+    const pourApi: EasyEdaApi = {
+      pcb_PrimitivePour: {
+        getAll: fn,
+        create: fn,
+        modify: fn,
+        delete: fn,
+        rebuildCopperRegions: fn,
+        rebuildAllCopperRegions: fn,
+        rebuildCopperRegionsByLayer: fn
+      },
+      pcb_PrimitivePoured: { getAll: fn },
+      pcb_PrimitiveFill: { getAll: fn, create: fn, modify: fn, delete: fn },
+      pcb_MathPolygon: { createPolygon: fn }
+    };
+    const caps = detectMethodCapabilities(() => pourApi);
+    for (const key of [
+      "pcb_PrimitivePour.getAll",
+      "pcb_PrimitivePour.create",
+      "pcb_PrimitivePour.rebuildAllCopperRegions",
+      "pcb_PrimitivePoured.getAll",
+      "pcb_PrimitiveFill.create",
+      "pcb_MathPolygon.createPolygon",
+      "copperZone.list",
+      "copperZone.create",
+      "copperZone.modify",
+      "copperZone.delete",
+      "copperZone.rebuild"
+    ]) {
+      expect(caps[key], key).toBe(true);
+    }
+    expect(caps["pcb_PrimitiveCopperArea.create"]).toBe(false);
+
+    const withoutPolygon = detectMethodCapabilities(() => ({ pcb_PrimitivePour: { create: fn } }));
+    expect(withoutPolygon["copperZone.create"]).toBe(false);
+    expect(detectMethodCapabilities(() => ({}))["copperZone.list"]).toBe(false);
+  });
 });

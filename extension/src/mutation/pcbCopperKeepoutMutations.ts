@@ -11,28 +11,35 @@ import {
 } from "../helpers.js";
 import { assertDocumentTargetMatch, extractDocumentIdentity } from "../identity.js";
 import { extensionMutations } from "./mutationManager.js";
+import {
+  CLEARANCE_NOT_APPLIED,
+  COORDINATE_NOTE,
+  assertNetExists,
+  buildModifyPlan,
+  computeBounds,
+  copperLayerName,
+  createNativeZone,
+  deleteNativeZone,
+  hasNativeFillApi,
+  hasNativePourApi,
+  listNativeCopperZones,
+  modifyNativeZone,
+  parseCreateOptions,
+  pointsToPolygonSource,
+  rebuildNativeCopper,
+  resolveCopperLayer,
+  resolveZoneFill,
+  tryResolveCopperLayer,
+  tryRebuildPour,
+  type CopperZoneCreateOptions,
+  type CopperZoneKind,
+  type CopperZoneModifyPlan,
+  type NormalizedCopperZone,
+  type PourFillMethod
+} from "./pcbCopperPour.js";
 import type { EasyEdaApi } from "../types.js";
 
-export interface NormalizedCopperZone {
-  primitiveId: string;
-  net?: string;
-  layer: string | number;
-  clearance?: number;
-  fillType?: string;
-  isPoured?: boolean;
-  points: Array<{ x: number; y: number }>;
-  vertexCount: number;
-  bounds: {
-    minX: number;
-    minY: number;
-    maxX: number;
-    maxY: number;
-    width: number;
-    height: number;
-  };
-  locked?: boolean;
-  raw?: Record<string, unknown>;
-}
+export type { NormalizedCopperZone } from "./pcbCopperPour.js";
 
 export interface NormalizedKeepout {
   primitiveId: string;
@@ -56,11 +63,17 @@ export type PcbCopperKeepoutOperation =
   | {
       entity: "copperZone";
       action: "create";
+      /** Empty only for a static fill without a net. */
       net: string;
       layer: string | number;
       points: Array<{ x: number; y: number }>;
       clearance?: number;
       fillType?: string;
+      /** "pour" / "fill" use the native API; absent means the legacy pcb_PrimitiveCopperArea path. */
+      kind?: "pour" | "fill";
+      pourFillMethod?: PourFillMethod;
+      fillMode?: number;
+      options?: CopperZoneCreateOptions;
     }
   | {
       entity: "copperZone";
@@ -72,17 +85,22 @@ export type PcbCopperKeepoutOperation =
         clearance?: number;
         fillType?: string;
         points?: Array<{ x: number; y: number }>;
+        [key: string]: unknown;
       };
+      zoneKind?: CopperZoneKind;
+      plan?: CopperZoneModifyPlan;
     }
   | {
       entity: "copperZone";
       action: "delete";
       zoneId: string;
+      zoneKind?: CopperZoneKind;
     }
   | {
       entity: "copperZone";
       action: "rebuild";
       zoneId?: string;
+      layer?: number;
     }
   | {
       entity: "keepout";
@@ -146,24 +164,6 @@ function parsePoints(rawPoints: unknown): Array<{ x: number; y: number }> {
   return result;
 }
 
-function computeBounds(points: Array<{ x: number; y: number }>) {
-  if (points.length === 0) {
-    return { minX: 0, minY: 0, maxX: 0, maxY: 0, width: 0, height: 0 };
-  }
-  const minX = Math.min(...points.map((p) => p.x));
-  const maxX = Math.max(...points.map((p) => p.x));
-  const minY = Math.min(...points.map((p) => p.y));
-  const maxY = Math.max(...points.map((p) => p.y));
-  return {
-    minX,
-    minY,
-    maxX,
-    maxY,
-    width: Number((maxX - minX).toFixed(4)),
-    height: Number((maxY - minY).toFixed(4))
-  };
-}
-
 export function normalizeCopperZone(raw: unknown, includeRaw = false): NormalizedCopperZone | null {
   if (!raw || typeof raw !== "object") return null;
 
@@ -190,6 +190,7 @@ export function normalizeCopperZone(raw: unknown, includeRaw = false): Normalize
 
   return {
     primitiveId,
+    kind: "legacy",
     net,
     layer,
     clearance,
@@ -234,25 +235,30 @@ export function normalizeKeepout(raw: unknown, includeRaw = false): NormalizedKe
   };
 }
 
+export type CopperZoneSource = "pcb_PrimitivePour" | "pcb_PrimitiveCopperArea" | "none";
+
+/**
+ * Lists copper zones: native pours and copper-layer fills (`pcb_PrimitivePour`, `pcb_PrimitiveFill`), or the legacy
+ * `pcb_PrimitiveCopperArea` class when only that exists. `pcb_PrimitiveRegion` is not a copper zone (it is a rule area
+ * / keepout), so it is no longer scanned here.
+ */
 export async function fetchPcbCopperZones(
   eda: EasyEdaApi,
   filters: { net?: string; layer?: string | number; primitiveId?: string; limit?: number; includeRaw?: boolean } = {}
-): Promise<{ total: number; count: number; zones: NormalizedCopperZone[] }> {
-  let rawList: unknown[] = [];
-  if (eda.pcb_PrimitiveCopperArea?.getAll) {
-    rawList = toArray(await eda.pcb_PrimitiveCopperArea.getAll());
-  } else if (eda.pcb_PrimitiveRegion?.getAll) {
-    // Check if regions include copper zones
-    const regions = toArray(await eda.pcb_PrimitiveRegion.getAll());
-    rawList = regions.filter((r: any) => {
-      const type = String(getProp(r, "getState_Type", ["type", "regionType"]) ?? "").toLowerCase();
-      return type.includes("copper") || type.includes("pour") || Boolean(r.net || r.netName);
-    });
-  }
+): Promise<{ total: number; count: number; zones: NormalizedCopperZone[]; source: CopperZoneSource }> {
+  let zones: NormalizedCopperZone[] = [];
+  let source: CopperZoneSource = "none";
 
-  let zones = rawList
-    .map((item) => normalizeCopperZone(item, filters.includeRaw))
-    .filter((z): z is NormalizedCopperZone => z !== null);
+  const native = await listNativeCopperZones(eda, filters.includeRaw);
+  if (native) {
+    zones = native;
+    source = "pcb_PrimitivePour";
+  } else if (eda.pcb_PrimitiveCopperArea?.getAll) {
+    zones = toArray(await eda.pcb_PrimitiveCopperArea.getAll())
+      .map((item) => normalizeCopperZone(item, filters.includeRaw))
+      .filter((z): z is NormalizedCopperZone => z !== null);
+    source = "pcb_PrimitiveCopperArea";
+  }
 
   const total = zones.length;
 
@@ -266,14 +272,17 @@ export async function fetchPcbCopperZones(
   }
   if (filters.layer !== undefined) {
     const layerStr = String(filters.layer).toLowerCase();
-    zones = zones.filter((z) => String(z.layer).toLowerCase() === layerStr);
+    const layerId = tryResolveCopperLayer(filters.layer);
+    zones = zones.filter(
+      (z) => String(z.layer).toLowerCase() === layerStr || (layerId !== undefined && z.layer === layerId)
+    );
   }
 
   const limit = filters.limit && filters.limit > 0 ? Math.min(filters.limit, 500) : 100;
   const count = zones.length;
   const limitedZones = zones.slice(0, limit);
 
-  return { total, count, zones: limitedZones };
+  return { total, count, zones: limitedZones, source };
 }
 
 export async function fetchPcbKeepouts(
@@ -343,198 +352,7 @@ export async function preparePcbCopperKeepoutMutation(
   }
 
   if (entity === "copperzone") {
-    if (action === "create") {
-      const net = stringOrUndefined(params.net);
-      if (!net) {
-        throw apiError("missing_parameters", "Copper zone creation requires 'net'.");
-      }
-      const layer = params.layer ?? 1;
-      let points = parsePoints(params.points);
-
-      // Support rectangular box as points shortcut
-      if (points.length === 0 && params.x !== undefined && params.y !== undefined && params.width && params.height) {
-        const x = Number(params.x);
-        const y = Number(params.y);
-        const w = Number(params.width);
-        const h = Number(params.height);
-        points = [
-          { x, y },
-          { x: x + w, y },
-          { x: x + w, y: y + h },
-          { x, y: y + h }
-        ];
-      }
-
-      if (points.length < 3) {
-        throw apiError(
-          "missing_parameters",
-          "Copper zone requires 'points' with at least 3 vertices (or x, y, width, height)."
-        );
-      }
-
-      const clearance = numeric(params.clearance) ?? 0.254;
-      const fillType = stringOrUndefined(params.fillType) ?? "solid";
-      const bounds = computeBounds(points);
-
-      const impact = `Creates copper zone on layer ${layer} (Net: ${net}, fill: ${fillType}, clearance: ${clearance}mm, area: ${bounds.width * bounds.height}mm²).`;
-      const operation: PcbCopperKeepoutOperation = {
-        entity: "copperZone",
-        action: "create",
-        net,
-        layer,
-        points,
-        clearance,
-        fillType
-      };
-
-      const record = extensionMutations.prepare({
-        domain: "pcb",
-        action: "createCopperZone",
-        target: currentTarget,
-        operation,
-        before: { exists: false },
-        requestedAfter: { net, layer, points, clearance, fillType, bounds },
-        changedKeys: ["net", "layer", "points", "clearance", "fillType"],
-        scope: `copperZone:create:layer=${layer}:net=${net}`,
-        impact,
-        ttlMs: 5 * 60_000
-      });
-
-      return {
-        mutationId: record.mutationId,
-        confirmation: record.confirmation,
-        action: "createCopperZone",
-        target: record.target,
-        preview: record.preview,
-        expiresAt: record.expiresAt
-      };
-    }
-
-    if (action === "modify") {
-      const zoneId = pickString(params, ["zoneId", "primitiveId", "id"]);
-      if (!zoneId) {
-        throw apiError("missing_parameters", "Copper zone modification requires 'zoneId'.");
-      }
-      const properties = isRecord(params.properties) ? (params.properties as Record<string, any>) : {};
-      const changedKeys = Object.keys(properties);
-      if (changedKeys.length === 0) {
-        throw apiError("missing_parameters", "Copper zone modification requires non-empty 'properties' object.");
-      }
-
-      const { zones } = await fetchPcbCopperZones(eda, { primitiveId: zoneId, limit: 1 });
-      const currentZone = zones[0];
-      if (!currentZone) {
-        throw apiError("not_found", `Copper zone with primitiveId '${zoneId}' not found on active PCB.`);
-      }
-
-      const impact = `Modifies copper zone ${zoneId} (Net: ${currentZone.net ?? "none"}, Layer: ${currentZone.layer}) changing fields: ${changedKeys.join(", ")}.`;
-      const operation: PcbCopperKeepoutOperation = {
-        entity: "copperZone",
-        action: "modify",
-        zoneId,
-        properties
-      };
-
-      const record = extensionMutations.prepare({
-        domain: "pcb",
-        action: "modifyCopperZone",
-        target: currentTarget,
-        operation,
-        before: currentZone,
-        requestedAfter: { ...currentZone, ...properties },
-        changedKeys,
-        scope: `copperZone:modify:${zoneId}`,
-        impact,
-        ttlMs: 5 * 60_000
-      });
-
-      return {
-        mutationId: record.mutationId,
-        confirmation: record.confirmation,
-        action: "modifyCopperZone",
-        target: record.target,
-        preview: record.preview,
-        expiresAt: record.expiresAt
-      };
-    }
-
-    if (action === "delete") {
-      const zoneId = pickString(params, ["zoneId", "primitiveId", "id"]);
-      if (!zoneId) {
-        throw apiError("missing_parameters", "Copper zone deletion requires 'zoneId'.");
-      }
-
-      const { zones } = await fetchPcbCopperZones(eda, { primitiveId: zoneId, limit: 1 });
-      const currentZone = zones[0];
-      if (!currentZone) {
-        throw apiError("not_found", `Copper zone with primitiveId '${zoneId}' not found on active PCB.`);
-      }
-
-      const impact = `Destructively deletes copper zone ${zoneId} (Net: ${currentZone.net ?? "none"}, Layer: ${currentZone.layer}).`;
-      const operation: PcbCopperKeepoutOperation = {
-        entity: "copperZone",
-        action: "delete",
-        zoneId
-      };
-
-      const record = extensionMutations.prepare({
-        domain: "pcb",
-        action: "deleteCopperZone",
-        target: currentTarget,
-        operation,
-        before: currentZone,
-        requestedAfter: { exists: false },
-        changedKeys: ["deleted"],
-        scope: `copperZone:delete:${zoneId}`,
-        impact,
-        ttlMs: 5 * 60_000
-      });
-
-      return {
-        mutationId: record.mutationId,
-        confirmation: record.confirmation,
-        action: "deleteCopperZone",
-        target: record.target,
-        preview: record.preview,
-        expiresAt: record.expiresAt
-      };
-    }
-
-    if (action === "rebuild") {
-      const zoneId = pickString(params, ["zoneId", "primitiveId", "id"]);
-      const { zones } = await fetchPcbCopperZones(eda, { limit: 100 });
-      const impact = zoneId
-        ? `Rebuilds copper pour calculations for zone ${zoneId}.`
-        : `Rebuilds all copper pours across the entire PCB (${zones.length} zone(s)).`;
-
-      const operation: PcbCopperKeepoutOperation = {
-        entity: "copperZone",
-        action: "rebuild",
-        zoneId
-      };
-
-      const record = extensionMutations.prepare({
-        domain: "pcb",
-        action: "rebuildCopper",
-        target: currentTarget,
-        operation,
-        before: { totalZones: zones.length, zones: zones.map((z) => ({ id: z.primitiveId, net: z.net })) },
-        requestedAfter: { rebuilt: true, zoneId },
-        changedKeys: ["rebuilt"],
-        scope: zoneId ? `copperZone:rebuild:${zoneId}` : `copperZone:rebuild:all`,
-        impact,
-        ttlMs: 5 * 60_000
-      });
-
-      return {
-        mutationId: record.mutationId,
-        confirmation: record.confirmation,
-        action: "rebuildCopper",
-        target: record.target,
-        preview: record.preview,
-        expiresAt: record.expiresAt
-      };
-    }
+    return prepareCopperZoneMutation(eda, params, currentTarget, action);
   }
 
   if (entity === "keepout") {
@@ -699,139 +517,7 @@ export async function executePcbCopperKeepoutMutation(
   const eda = api();
 
   if (op.entity === "copperZone") {
-    if (op.action === "create") {
-      let createdId: string | undefined;
-
-      if (eda.pcb_PrimitiveCopperArea?.create) {
-        const res = await eda.pcb_PrimitiveCopperArea.create({
-          net: op.net,
-          layer: op.layer,
-          path: op.points,
-          clearance: op.clearance,
-          fillType: op.fillType
-        });
-        createdId = stringOrUndefined(
-          getProp(res, "getState_PrimitiveId", ["primitiveId", "id", "uuid"]) ??
-            (typeof res === "string" ? res : undefined)
-        );
-      } else if (eda.pcb_PrimitiveRegion?.create) {
-        const res = await eda.pcb_PrimitiveRegion.create({
-          type: "copperArea",
-          layer: op.layer,
-          net: op.net,
-          path: op.points,
-          clearance: op.clearance
-        });
-        createdId = stringOrUndefined(
-          getProp(res, "getState_PrimitiveId", ["primitiveId", "id", "uuid"]) ??
-            (typeof res === "string" ? res : undefined)
-        );
-      } else {
-        ensureApi("pcb_PrimitiveCopperArea", "create", eda);
-      }
-
-      // Readback verification
-      const { zones } = await fetchPcbCopperZones(eda, {
-        net: op.net,
-        layer: op.layer,
-        primitiveId: createdId,
-        limit: 10
-      });
-
-      const matchedZone = createdId ? zones.find((z) => z.primitiveId === createdId) : zones[0];
-      if (!matchedZone) {
-        throw apiError("readback_failed", "Created copper zone could not be verified on readback.");
-      }
-
-      return {
-        executed: true,
-        readback: {
-          action: "createCopperZone",
-          primitiveId: matchedZone.primitiveId,
-          zone: matchedZone
-        }
-      };
-    }
-
-    if (op.action === "modify") {
-      if (eda.pcb_PrimitiveCopperArea?.modify) {
-        await eda.pcb_PrimitiveCopperArea.modify(op.zoneId, op.properties);
-      } else if (eda.pcb_PrimitiveRegion?.modify) {
-        await eda.pcb_PrimitiveRegion.modify(op.zoneId, op.properties);
-      } else {
-        ensureApi("pcb_PrimitiveCopperArea", "modify", eda);
-      }
-
-      // Readback verification
-      const { zones } = await fetchPcbCopperZones(eda, { primitiveId: op.zoneId, limit: 1 });
-      const modifiedZone = zones[0];
-      if (!modifiedZone) {
-        throw apiError("readback_failed", `Modified copper zone '${op.zoneId}' could not be read back.`);
-      }
-
-      return {
-        executed: true,
-        readback: {
-          action: "modifyCopperZone",
-          primitiveId: op.zoneId,
-          before,
-          zone: modifiedZone
-        }
-      };
-    }
-
-    if (op.action === "delete") {
-      if (eda.pcb_PrimitiveCopperArea?.delete) {
-        await eda.pcb_PrimitiveCopperArea.delete([op.zoneId]);
-      } else if (eda.pcb_PrimitiveRegion?.delete) {
-        await eda.pcb_PrimitiveRegion.delete([op.zoneId]);
-      } else {
-        ensureApi("pcb_PrimitiveCopperArea", "delete", eda);
-      }
-
-      // Readback verification: verify it is gone
-      const { zones } = await fetchPcbCopperZones(eda, { primitiveId: op.zoneId, limit: 1 });
-      if (zones.length > 0) {
-        throw apiError("readback_failed", `Copper zone '${op.zoneId}' still exists after delete operation.`);
-      }
-
-      return {
-        executed: true,
-        readback: {
-          action: "deleteCopperZone",
-          primitiveId: op.zoneId,
-          deleted: true
-        }
-      };
-    }
-
-    if (op.action === "rebuild") {
-      if (eda.pcb_Document?.rebuildAllCopperArea) {
-        await eda.pcb_Document.rebuildAllCopperArea();
-      } else if (eda.pcb_Document?.rebuildCopperArea) {
-        await eda.pcb_Document.rebuildCopperArea(op.zoneId);
-      } else if (eda.pcb_PrimitiveCopperArea?.rebuildAll) {
-        await eda.pcb_PrimitiveCopperArea.rebuildAll();
-      } else if (eda.pcb_PrimitiveCopperArea?.rebuild && op.zoneId) {
-        await eda.pcb_PrimitiveCopperArea.rebuild(op.zoneId);
-      } else if (eda.pcb_Document?.rebuildCopper) {
-        await eda.pcb_Document.rebuildCopper();
-      } else {
-        ensureApi("pcb_Document", "rebuildAllCopperArea", eda);
-      }
-
-      const { total, zones } = await fetchPcbCopperZones(eda, { limit: 100 });
-      return {
-        executed: true,
-        readback: {
-          action: "rebuildCopper",
-          rebuilt: true,
-          zoneId: op.zoneId ?? "all",
-          totalZones: total,
-          zones: zones.map((z) => ({ primitiveId: z.primitiveId, net: z.net, isPoured: z.isPoured }))
-        }
-      };
-    }
+    return executeCopperZoneMutation(eda, op, before);
   }
 
   if (op.entity === "keepout") {
@@ -939,4 +625,524 @@ export async function executePcbCopperKeepoutMutation(
   }
 
   throw apiError("invalid_parameters", "Unsupported operation for copper/keepout execution.");
+}
+
+type CopperZoneOperation = Extract<PcbCopperKeepoutOperation, { entity: "copperZone" }>;
+type DocumentTarget = ReturnType<typeof extractDocumentIdentity>;
+const PREVIEW_TTL_MS = 5 * 60_000;
+
+function preparedResult(
+  record: { mutationId: string; confirmation: string; target: unknown; preview: unknown; expiresAt: string },
+  action: string,
+  warnings: string[] = []
+): Record<string, unknown> {
+  return {
+    mutationId: record.mutationId,
+    confirmation: record.confirmation,
+    action,
+    target: record.target,
+    preview: record.preview,
+    expiresAt: record.expiresAt,
+    ...(warnings.length > 0 ? { warnings } : {})
+  };
+}
+
+/** Reads `points`, or builds a rectangle from the `x`, `y`, `width`, `height` shortcut. */
+function zonePointsFromParams(params: Record<string, any>): Array<{ x: number; y: number }> {
+  const points = parsePoints(params.points);
+  if (points.length === 0 && params.x !== undefined && params.y !== undefined && params.width && params.height) {
+    const x = Number(params.x);
+    const y = Number(params.y);
+    const w = Number(params.width);
+    const h = Number(params.height);
+    return [
+      { x, y },
+      { x: x + w, y },
+      { x: x + w, y: y + h },
+      { x, y: y + h }
+    ];
+  }
+  return points;
+}
+
+function zoneLabel(zone: NormalizedCopperZone): string {
+  const kind = zone.kind === "fill" ? "static copper fill" : "copper pour";
+  return `${kind} ${zone.primitiveId} (net: ${zone.net ?? "none"}, layer: ${zone.layerName ?? zone.layer})`;
+}
+
+function hasAnyRebuildApi(eda: EasyEdaApi): boolean {
+  const pour = eda.pcb_PrimitivePour;
+  return Boolean(
+    pour?.rebuildAllCopperRegions ||
+    pour?.rebuildCopperRegions ||
+    pour?.rebuildCopperRegionsByLayer ||
+    pour?.get ||
+    eda.pcb_Document?.rebuildAllCopperArea ||
+    eda.pcb_Document?.rebuildCopperArea ||
+    eda.pcb_Document?.rebuildCopper ||
+    eda.pcb_PrimitiveCopperArea?.rebuildAll ||
+    eda.pcb_PrimitiveCopperArea?.rebuild
+  );
+}
+
+async function findCopperZone(eda: EasyEdaApi, zoneId: string): Promise<NormalizedCopperZone> {
+  const { zones } = await fetchPcbCopperZones(eda, { primitiveId: zoneId, limit: 1 });
+  const zone = zones[0];
+  if (!zone) {
+    throw apiError("not_found", `Copper zone with primitiveId '${zoneId}' not found on active PCB.`);
+  }
+  return zone;
+}
+
+async function prepareCopperZoneMutation(
+  eda: EasyEdaApi,
+  params: Record<string, any>,
+  currentTarget: DocumentTarget,
+  action: string
+): Promise<Record<string, unknown>> {
+  if (action === "create") {
+    const extra = isRecord(params.properties) ? (params.properties as Record<string, unknown>) : undefined;
+    const fillSpec = resolveZoneFill(params.fillType ?? extra?.fillType);
+    const net = stringOrUndefined(params.net);
+    const points = zonePointsFromParams(params);
+    if (points.length < 3) {
+      throw apiError(
+        "missing_parameters",
+        "Copper zone requires 'points' with at least 3 vertices (or x, y, width, height)."
+      );
+    }
+    const clearance = numeric(params.clearance);
+    const native = fillSpec.kind === "pour" ? hasNativePourApi(eda) : hasNativeFillApi(eda);
+
+    if (!native) {
+      if (fillSpec.kind === "fill" || !eda.pcb_PrimitiveCopperArea?.create) {
+        throw apiError(
+          "api_unavailable",
+          fillSpec.kind === "fill"
+            ? "EasyEDA Pro API eda.pcb_PrimitiveFill.create / eda.pcb_MathPolygon.createPolygon is unavailable in this context."
+            : "EasyEDA Pro API eda.pcb_PrimitivePour.create / eda.pcb_MathPolygon.createPolygon is unavailable in this context."
+        );
+      }
+      // Legacy pcb_PrimitiveCopperArea path, kept for builds that only expose that class.
+      if (!net) throw apiError("missing_parameters", "Copper zone creation requires 'net'.");
+      const layer = params.layer ?? 1;
+      const fillType = stringOrUndefined(params.fillType) ?? "solid";
+      const bounds = computeBounds(points);
+      const operation: CopperZoneOperation = {
+        entity: "copperZone",
+        action: "create",
+        net,
+        layer,
+        points,
+        ...(clearance !== undefined ? { clearance } : {}),
+        fillType
+      };
+      const record = extensionMutations.prepare({
+        domain: "pcb",
+        action: "createCopperZone",
+        target: currentTarget,
+        operation,
+        before: { exists: false },
+        requestedAfter: { net, layer, points, clearance, fillType, bounds },
+        changedKeys: ["net", "layer", "points", "clearance", "fillType"],
+        scope: `copperZone:create:layer=${layer}:net=${net}`,
+        impact: `Creates copper zone on layer ${layer} (Net: ${net}, fill: ${fillType}) through legacy pcb_PrimitiveCopperArea.`,
+        ttlMs: PREVIEW_TTL_MS
+      });
+      return preparedResult(record, "createCopperZone");
+    }
+
+    if (fillSpec.kind === "pour" && !net) {
+      throw apiError("missing_parameters", "Copper pour creation requires 'net' (an existing net name).");
+    }
+    const layer = resolveCopperLayer(params.layer, 1);
+    if (net) await assertNetExists(eda, net);
+    const options = parseCreateOptions(extra, fillSpec.kind);
+    const warnings = clearance !== undefined ? [CLEARANCE_NOT_APPLIED] : [];
+    const bounds = computeBounds(points);
+    const layerName = copperLayerName(layer) ?? String(layer);
+    const fillLabel = fillSpec.kind === "pour" ? (fillSpec.pourFillMethod ?? "solid") : "fill";
+    const polygonSource = pointsToPolygonSource(points);
+
+    const impact =
+      `${fillSpec.kind === "pour" ? "Creates a copper pour" : "Creates a static copper fill"} on ${layerName} (layer ${layer}), ` +
+      `${net ? `net ${net}` : "no net"}, fill ${fillLabel}, ${points.length} vertices, ` +
+      `bounds ${bounds.width} x ${bounds.height} from (${bounds.minX}, ${bounds.minY}) in native PCB units (mil)` +
+      `${options.rebuild ? ", then refills this pour" : ""}.` +
+      (warnings.length > 0 ? ` Note: ${warnings.join(" ")}` : "");
+
+    const operation: CopperZoneOperation = {
+      entity: "copperZone",
+      action: "create",
+      net: net ?? "",
+      layer,
+      points,
+      fillType: fillLabel,
+      kind: fillSpec.kind,
+      ...(fillSpec.pourFillMethod ? { pourFillMethod: fillSpec.pourFillMethod } : {}),
+      ...(fillSpec.fillMode !== undefined ? { fillMode: fillSpec.fillMode } : {}),
+      ...(clearance !== undefined ? { clearance } : {}),
+      options
+    };
+
+    const record = extensionMutations.prepare({
+      domain: "pcb",
+      action: "createCopperZone",
+      target: currentTarget,
+      operation,
+      before: { exists: false },
+      requestedAfter: {
+        kind: fillSpec.kind,
+        net: net ?? null,
+        layer,
+        layerName,
+        fillType: fillLabel,
+        points,
+        bounds,
+        options,
+        polygonSource,
+        coordinateNote: COORDINATE_NOTE
+      },
+      changedKeys: ["kind", "net", "layer", "points", "fillType", ...Object.keys(options)],
+      scope: `copperZone:create:${fillSpec.kind}:layer=${layer}:net=${net ?? "none"}`,
+      impact,
+      ttlMs: PREVIEW_TTL_MS
+    });
+    return preparedResult(record, "createCopperZone", warnings);
+  }
+
+  if (action === "modify") {
+    const zoneId = pickString(params, ["zoneId", "primitiveId", "id"]);
+    if (!zoneId) {
+      throw apiError("missing_parameters", "Copper zone modification requires 'zoneId'.");
+    }
+    const properties = isRecord(params.properties) ? (params.properties as Record<string, any>) : {};
+    const changedKeys = Object.keys(properties);
+    if (changedKeys.length === 0) {
+      throw apiError("missing_parameters", "Copper zone modification requires non-empty 'properties' object.");
+    }
+    const currentZone = await findCopperZone(eda, zoneId);
+
+    if (currentZone.kind === "pour" || currentZone.kind === "fill") {
+      const { plan, warnings } = buildModifyPlan(currentZone.kind, properties, parsePoints);
+      if (plan.net) await assertNetExists(eda, plan.net);
+      const requestedAfter: Record<string, unknown> = { ...currentZone };
+      if (plan.net !== undefined) requestedAfter.net = plan.net;
+      if (plan.layer !== undefined) {
+        requestedAfter.layer = plan.layer;
+        requestedAfter.layerName = copperLayerName(plan.layer);
+      }
+      if (plan.points) {
+        requestedAfter.points = plan.points;
+        requestedAfter.vertexCount = plan.points.length;
+        requestedAfter.bounds = computeBounds(plan.points);
+        requestedAfter.polygonSource = pointsToPolygonSource(plan.points);
+      }
+      if (plan.pourFillMethod) requestedAfter.fillType = plan.pourFillMethod;
+      if (plan.fillMode !== undefined) requestedAfter.fillType = "fill";
+      for (const key of ["preserveSilos", "pourName", "pourPriority", "lineWidth"] as const) {
+        if (plan[key] !== undefined) requestedAfter[key] = plan[key];
+      }
+      if (plan.primitiveLock !== undefined) requestedAfter.locked = plan.primitiveLock;
+
+      const operation: CopperZoneOperation = {
+        entity: "copperZone",
+        action: "modify",
+        zoneId,
+        properties,
+        zoneKind: currentZone.kind,
+        plan
+      };
+      const record = extensionMutations.prepare({
+        domain: "pcb",
+        action: "modifyCopperZone",
+        target: currentTarget,
+        operation,
+        before: currentZone,
+        requestedAfter,
+        changedKeys,
+        scope: `copperZone:modify:${zoneId}`,
+        impact:
+          `Modifies ${zoneLabel(currentZone)} changing: ${changedKeys.join(", ")}` +
+          `${plan.rebuild ? "; then refills it" : ""}.` +
+          (warnings.length > 0 ? ` Note: ${warnings.join(" ")}` : ""),
+        ttlMs: PREVIEW_TTL_MS
+      });
+      return preparedResult(record, "modifyCopperZone", warnings);
+    }
+
+    const operation: CopperZoneOperation = {
+      entity: "copperZone",
+      action: "modify",
+      zoneId,
+      properties,
+      zoneKind: currentZone.kind
+    };
+    const record = extensionMutations.prepare({
+      domain: "pcb",
+      action: "modifyCopperZone",
+      target: currentTarget,
+      operation,
+      before: currentZone,
+      requestedAfter: { ...currentZone, ...properties },
+      changedKeys,
+      scope: `copperZone:modify:${zoneId}`,
+      impact: `Modifies copper zone ${zoneId} (Net: ${currentZone.net ?? "none"}, Layer: ${currentZone.layer}) changing fields: ${changedKeys.join(", ")}.`,
+      ttlMs: PREVIEW_TTL_MS
+    });
+    return preparedResult(record, "modifyCopperZone");
+  }
+
+  if (action === "delete") {
+    const zoneId = pickString(params, ["zoneId", "primitiveId", "id"]);
+    if (!zoneId) {
+      throw apiError("missing_parameters", "Copper zone deletion requires 'zoneId'.");
+    }
+    const currentZone = await findCopperZone(eda, zoneId);
+    const operation: CopperZoneOperation = {
+      entity: "copperZone",
+      action: "delete",
+      zoneId,
+      zoneKind: currentZone.kind
+    };
+    const record = extensionMutations.prepare({
+      domain: "pcb",
+      action: "deleteCopperZone",
+      target: currentTarget,
+      operation,
+      before: currentZone,
+      requestedAfter: { exists: false },
+      changedKeys: ["deleted"],
+      scope: `copperZone:delete:${zoneId}`,
+      impact: `Destructively deletes ${zoneLabel(currentZone)}${currentZone.kind === "pour" ? " and its poured copper" : ""}.`,
+      ttlMs: PREVIEW_TTL_MS
+    });
+    return preparedResult(record, "deleteCopperZone");
+  }
+
+  if (action === "rebuild") {
+    if (!hasAnyRebuildApi(eda)) {
+      throw apiError(
+        "api_unavailable",
+        "EasyEDA Pro API eda.pcb_PrimitivePour.rebuildAllCopperRegions / rebuildCopperRegions is unavailable in this context."
+      );
+    }
+    const zoneId = pickString(params, ["zoneId", "primitiveId", "id"]);
+    const layer = !zoneId && params.layer !== undefined ? resolveCopperLayer(params.layer) : undefined;
+    const { zones } = await fetchPcbCopperZones(eda, { limit: 500 });
+    if (zoneId) {
+      const zone = await findCopperZone(eda, zoneId);
+      if (zone.kind === "fill") {
+        throw apiError("invalid_parameters", `'${zoneId}' is a static copper fill; only pours are refilled.`);
+      }
+    }
+    const pours = zones.filter((z) => z.kind !== "fill");
+    const impact = zoneId
+      ? `Refills copper pour ${zoneId}.`
+      : layer !== undefined
+        ? `Refills all copper pours on ${copperLayerName(layer) ?? layer} (layer ${layer}).`
+        : `Refills all copper pours across the entire PCB (${pours.length} pour(s)), including inner plane copper.`;
+
+    const operation: CopperZoneOperation = {
+      entity: "copperZone",
+      action: "rebuild",
+      ...(zoneId ? { zoneId } : {}),
+      ...(layer !== undefined ? { layer } : {})
+    };
+    const record = extensionMutations.prepare({
+      domain: "pcb",
+      action: "rebuildCopper",
+      target: currentTarget,
+      operation,
+      before: {
+        totalZones: zones.length,
+        zones: zones.map((z) => ({ id: z.primitiveId, net: z.net, kind: z.kind, isPoured: z.isPoured }))
+      },
+      requestedAfter: { rebuilt: true, zoneId, layer },
+      changedKeys: ["rebuilt"],
+      scope: zoneId
+        ? `copperZone:rebuild:${zoneId}`
+        : layer !== undefined
+          ? `copperZone:rebuild:layer=${layer}`
+          : `copperZone:rebuild:all`,
+      impact,
+      ttlMs: PREVIEW_TTL_MS
+    });
+    return preparedResult(record, "rebuildCopper");
+  }
+
+  throw apiError("invalid_parameters", `Unsupported copper zone mutation action '${action}'.`);
+}
+
+async function executeCopperZoneMutation(
+  eda: EasyEdaApi,
+  op: CopperZoneOperation,
+  before?: unknown
+): Promise<{ executed: boolean; readback: Record<string, unknown> }> {
+  if (op.action === "create") {
+    if (op.kind === "pour" || op.kind === "fill") {
+      const layer = typeof op.layer === "number" ? op.layer : resolveCopperLayer(op.layer);
+      const created = await createNativeZone(eda, {
+        kind: op.kind,
+        net: op.net || undefined,
+        layer,
+        points: op.points,
+        pourFillMethod: op.pourFillMethod,
+        fillMode: op.fillMode,
+        options: op.options ?? {}
+      });
+      const rebuild =
+        op.kind === "pour" && op.options?.rebuild !== false
+          ? await tryRebuildPour(eda, created.createdId, created.created)
+          : undefined;
+      const { zones } = await fetchPcbCopperZones(eda, { primitiveId: created.createdId, limit: 1 });
+      const zone = zones[0];
+      if (!zone) {
+        throw apiError(
+          "readback_failed",
+          `Created ${op.kind} '${created.createdId}' could not be read back from the PCB.`
+        );
+      }
+      const warnings = op.clearance !== undefined ? [CLEARANCE_NOT_APPLIED] : [];
+      return {
+        executed: true,
+        readback: {
+          action: "createCopperZone",
+          primitiveId: created.createdId,
+          kind: op.kind,
+          method: created.method,
+          zone,
+          polygonSource: created.polygonSource,
+          ...(rebuild ? { rebuild } : {}),
+          ...(warnings.length > 0 ? { warnings } : {}),
+          coordinateNote: COORDINATE_NOTE
+        }
+      };
+    }
+
+    // Legacy pcb_PrimitiveCopperArea path.
+    let createdId: string | undefined;
+    if (eda.pcb_PrimitiveCopperArea?.create) {
+      const res = await eda.pcb_PrimitiveCopperArea.create({
+        net: op.net,
+        layer: op.layer,
+        path: op.points,
+        clearance: op.clearance,
+        fillType: op.fillType
+      });
+      createdId = stringOrUndefined(
+        getProp(res, "getState_PrimitiveId", ["primitiveId", "id", "uuid"]) ??
+          (typeof res === "string" ? res : undefined)
+      );
+    } else {
+      ensureApi("pcb_PrimitivePour", "create", eda);
+    }
+    const { zones } = await fetchPcbCopperZones(eda, {
+      net: op.net,
+      layer: op.layer,
+      primitiveId: createdId,
+      limit: 10
+    });
+    const matchedZone = createdId ? zones.find((z) => z.primitiveId === createdId) : zones[0];
+    if (!matchedZone) {
+      throw apiError("readback_failed", "Created copper zone could not be verified on readback.");
+    }
+    return {
+      executed: true,
+      readback: { action: "createCopperZone", primitiveId: matchedZone.primitiveId, zone: matchedZone }
+    };
+  }
+
+  if (op.action === "modify") {
+    let extra: Record<string, unknown> = {};
+    if ((op.zoneKind === "pour" || op.zoneKind === "fill") && op.plan) {
+      const res = await modifyNativeZone(eda, op.zoneKind, op.zoneId, op.plan);
+      const rebuild = op.zoneKind === "pour" && op.plan.rebuild ? await tryRebuildPour(eda, op.zoneId) : undefined;
+      extra = {
+        kind: op.zoneKind,
+        method: res.method,
+        ...(res.polygonSource ? { polygonSource: res.polygonSource } : {}),
+        ...(rebuild ? { rebuild } : {}),
+        ...(op.properties.clearance !== undefined ? { warnings: [CLEARANCE_NOT_APPLIED] } : {})
+      };
+    } else if (eda.pcb_PrimitiveCopperArea?.modify) {
+      await eda.pcb_PrimitiveCopperArea.modify(op.zoneId, op.properties);
+    } else {
+      ensureApi("pcb_PrimitivePour", "modify", eda);
+    }
+
+    const { zones } = await fetchPcbCopperZones(eda, { primitiveId: op.zoneId, limit: 1 });
+    const modifiedZone = zones[0];
+    if (!modifiedZone) {
+      throw apiError("readback_failed", `Modified copper zone '${op.zoneId}' could not be read back.`);
+    }
+    return {
+      executed: true,
+      readback: { action: "modifyCopperZone", primitiveId: op.zoneId, before, zone: modifiedZone, ...extra }
+    };
+  }
+
+  if (op.action === "delete") {
+    let extra: Record<string, unknown> = {};
+    if (op.zoneKind === "pour" || op.zoneKind === "fill") {
+      const res = await deleteNativeZone(eda, op.zoneKind, op.zoneId);
+      extra = { kind: op.zoneKind, method: res.method, orphanPouredRemoved: res.orphanPouredRemoved };
+    } else if (eda.pcb_PrimitiveCopperArea?.delete) {
+      await eda.pcb_PrimitiveCopperArea.delete([op.zoneId]);
+    } else {
+      ensureApi("pcb_PrimitivePour", "delete", eda);
+    }
+
+    const { zones } = await fetchPcbCopperZones(eda, { primitiveId: op.zoneId, limit: 1 });
+    if (zones.length > 0) {
+      throw apiError("readback_failed", `Copper zone '${op.zoneId}' still exists after delete operation.`);
+    }
+    return {
+      executed: true,
+      readback: { action: "deleteCopperZone", primitiveId: op.zoneId, deleted: true, ...extra }
+    };
+  }
+
+  if (op.action === "rebuild") {
+    const native = await rebuildNativeCopper(eda, { zoneId: op.zoneId, layer: op.layer });
+    let method: string;
+    if (native) {
+      method = native.method;
+    } else if (eda.pcb_Document?.rebuildAllCopperArea) {
+      await eda.pcb_Document.rebuildAllCopperArea();
+      method = "pcb_Document.rebuildAllCopperArea";
+    } else if (eda.pcb_Document?.rebuildCopperArea) {
+      await eda.pcb_Document.rebuildCopperArea(op.zoneId);
+      method = "pcb_Document.rebuildCopperArea";
+    } else if (eda.pcb_PrimitiveCopperArea?.rebuildAll) {
+      await eda.pcb_PrimitiveCopperArea.rebuildAll();
+      method = "pcb_PrimitiveCopperArea.rebuildAll";
+    } else if (eda.pcb_PrimitiveCopperArea?.rebuild && op.zoneId) {
+      await eda.pcb_PrimitiveCopperArea.rebuild(op.zoneId);
+      method = "pcb_PrimitiveCopperArea.rebuild";
+    } else if (eda.pcb_Document?.rebuildCopper) {
+      await eda.pcb_Document.rebuildCopper();
+      method = "pcb_Document.rebuildCopper";
+    } else {
+      ensureApi("pcb_PrimitivePour", "rebuildAllCopperRegions", eda);
+      method = "none";
+    }
+
+    const { total, zones } = await fetchPcbCopperZones(eda, { limit: 100 });
+    return {
+      executed: true,
+      readback: {
+        action: "rebuildCopper",
+        rebuilt: true,
+        zoneId: op.zoneId ?? "all",
+        ...(op.layer !== undefined ? { layer: op.layer } : {}),
+        method,
+        ...(native ? { pouredCount: native.pouredCount, poured: native.poured } : {}),
+        totalZones: total,
+        zones: zones.map((z) => ({ primitiveId: z.primitiveId, kind: z.kind, net: z.net, isPoured: z.isPoured }))
+      }
+    };
+  }
+
+  throw apiError("invalid_parameters", "Unsupported copper zone operation.");
 }
