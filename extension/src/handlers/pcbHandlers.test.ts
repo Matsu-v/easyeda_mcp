@@ -507,6 +507,15 @@ describe("Extension PCB Handlers - Pads and Components", () => {
           ]
         });
         expect(clearance.evidence).toMatchObject({ actual: 0, expected: 0.176, unit: "mm" });
+        expect(result.rawResult).toBeUndefined();
+        expect(result.rawSummary).toEqual({
+          topLevelItems: 2,
+          records: 5,
+          groups: [
+            { group: "Connection Error", count: 4 },
+            { group: "Clearance Error > Hole to Track > copperThickness1oz", count: 1 }
+          ]
+        });
       });
 
       it("accepts a flat array of panel strings", async () => {

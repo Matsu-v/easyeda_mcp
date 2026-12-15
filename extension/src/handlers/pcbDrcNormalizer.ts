@@ -108,7 +108,7 @@ export function classifyDrcRule(rawRule: string | undefined, message: string): {
     return { rule: rawRule && !/general|error/i.test(rawRule) ? rawRule : "UnroutedNet", category: "Unrouted" };
   }
 
-  if (/connection error|disconnect|not connected|unconnected/i.test(combined)) {
+  if (/connection error|no connection|disconnect|not connected|unconnected/i.test(combined)) {
     return { rule: rawRule && !/general|error/i.test(rawRule) ? rawRule : "Connection", category: "Connection" };
   }
 
@@ -156,7 +156,7 @@ export function extractViolationCoordinates(
   // IPCB_DrcViolation carries `position: { x, y }` in mil. Verbose check() records carry `pos` and
   // `errData.position` in EasyEDA's internal 10-mil unit (live board: pad at 20750.8 mil reported 2075.0845).
   const position = isRecord(rec.position) ? (rec.position as Record<string, unknown>) : {};
-  const errData = isRecord(rec.errData) ? (rec.errData as Record<string, unknown>) : {};
+  const errData = drcErrData(rec) ?? {};
   const internal = isRecord(rec.pos)
     ? (rec.pos as Record<string, unknown>)
     : isRecord(errData.position)
@@ -313,10 +313,16 @@ export function normalizeDrcViolation(
   }
 
   const rec = isRecord(raw) ? (raw as Record<string, unknown>) : {};
-  const text = ["message", "desc", "description", "text", "detail", "error", "explanation", "msg", "content"]
+  const text = ["message", "desc", "description", "text", "detail", "error", "msg", "content"]
     .map((key) => rec[key])
     .find((value): value is string => typeof value === "string" && value.trim() !== "");
-  const message = text ?? composeDrcRecordMessage(rec, group) ?? JSON.stringify(sanitize(rec));
+  const explanation = renderDrcExplanation(rec, recordDrcObjects(rec));
+  // IPCB_DrcViolation: a string explanation is the whole message. Verbose check() leaves: prefix the panel path.
+  const message =
+    text ??
+    (typeof rec.explanation === "string" ? explanation : undefined) ??
+    composeDrcRecordMessage(rec, group, explanation) ??
+    JSON.stringify(sanitize(rec));
   const rawSeverity = String(rec.severity ?? rec.level ?? rec.type ?? "").toLowerCase();
   const warning = rawSeverity
     ? rawSeverity.includes("warn")
@@ -336,8 +342,11 @@ function buildDrcViolation(
   const panel = parseDrcPanelText(message);
   // DRC panel levels: [error type, check item, rule name], e.g. ["Clearance Error", "Hole to Track", "copperThickness1oz"].
   const header = group.length ? group : panel.header;
+  const errData = drcErrData(rec) ?? {};
   const errorType = pickString(rec, ["errorType"]) ?? header[0];
-  const ruleName = pickString(rec, ["ruleName"]) ?? header[2];
+  const ruleName = pickString(rec, ["ruleName"]) ?? pickString(errData, ["ruleName", "name"]) ?? header[2];
+  // Verbose leaves: errorType is the family ("Connection Error"), errData.errorType the check ("No Connection").
+  const checkItem = pickString(errData, ["errorType"]);
   const explicitRule = pickString(rec, ["rule", "ruleCode", "code", "type", "ruleType", "name"]);
 
   let rule: string;
@@ -349,15 +358,13 @@ function buildDrcViolation(
     category = family ?? classifyDrcRule(undefined, `${errorType} ${message}`).category;
     if (pickString(rec, ["errorType"])) {
       // IPCB_DrcViolation: errorType is either a family ("Clearance Error") or a check item ("Hole to Track").
-      rule = family ? (ruleName ?? family) : errorType;
+      rule = family ? ((checkItem !== errorType ? checkItem : undefined) ?? ruleName ?? family) : errorType;
     } else {
       rule = header[1] ?? category;
     }
   }
 
-  const layerIds = Array.isArray(rec.layerIds)
-    ? (rec.layerIds as unknown[]).filter((id): id is number => typeof id === "number")
-    : [];
+  const layerIds = drcRecordLayerIds(rec);
   const layer =
     pickString(rec, ["layer", "layerName", "layerId"]) ??
     (typeof rec.layer === "number" ? String(rec.layer) : undefined) ??
@@ -376,6 +383,7 @@ function buildDrcViolation(
 
   const id =
     pickString(rec, ["id", "violationId", "uuid", "globalIndex"]) ??
+    pickString(errData, ["globalIndex"]) ??
     (typeof rec.globalIndex === "number" ? String(rec.globalIndex) : undefined) ??
     `violation-${index + 1}`;
 
@@ -390,7 +398,7 @@ function buildDrcViolation(
     layer,
     nets: Array.from(nets),
     coordinates: extractViolationCoordinates(rec, message),
-    evidence: extractViolationEvidence(rec, message),
+    evidence: extractViolationEvidence({ ...errData, ...rec }, message),
     raw: rawOut
   };
   if (layerIds.length) violation.layerIds = layerIds;
@@ -401,16 +409,85 @@ function buildDrcViolation(
 }
 
 /** Message for a record without text, e.g. an IPCB_DrcViolation with an empty `explanation`. */
-function composeDrcRecordMessage(rec: Record<string, unknown>, group: string[]): string | undefined {
+function composeDrcRecordMessage(
+  rec: Record<string, unknown>,
+  group: string[],
+  explanation: string | undefined
+): string | undefined {
   const parts = [...group];
   for (const key of ["errorType", "ruleName"]) {
     const value = pickString(rec, [key]);
     if (value && !parts.includes(value)) parts.push(value);
   }
-  for (const object of recordDrcObjects(rec)) {
-    parts.push(formatDrcObject(object));
+  if (explanation) {
+    parts.push(explanation);
+  } else {
+    for (const object of recordDrcObjects(rec)) {
+      parts.push(formatDrcObject(object));
+    }
   }
   return parts.length ? parts.join(", ") : undefined;
+}
+
+/** `errData` of a record: top-level, or inside `explanation` (verbose check() leaves). */
+function drcErrData(rec: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (isRecord(rec.errData)) return rec.errData as Record<string, unknown>;
+  const explanation = rec.explanation;
+  if (isRecord(explanation) && isRecord((explanation as Record<string, unknown>).errData)) {
+    return (explanation as Record<string, unknown>).errData as Record<string, unknown>;
+  }
+  return undefined;
+}
+
+/** Layer ids of a DRC record (`layerIds`, or `errData.layerIds` in verbose check() leaves). */
+export function drcRecordLayerIds(raw: unknown): number[] {
+  if (!isRecord(raw)) return [];
+  const rec = raw as Record<string, unknown>;
+  const ids = Array.isArray(rec.layerIds) ? rec.layerIds : drcErrData(rec)?.layerIds;
+  return Array.isArray(ids) ? (ids as unknown[]).filter((id): id is number => typeof id === "number") : [];
+}
+
+/**
+ * Renders EasyEDA's explanation text: `{ str: "{obj1} is disconnected from other objects of the same network" }`
+ * with `{obj1}` → `SMD Pad (CGND): TP2_1` (the record's obj1 `typeName` + `suffix`, as the DRC panel shows it).
+ * Other `{key}` placeholders come from `errData`, the record, then `explanation.param`.
+ */
+function renderDrcExplanation(rec: Record<string, unknown>, objects: DrcObjectRef[]): string | undefined {
+  const explanation = rec.explanation;
+  const template =
+    typeof explanation === "string"
+      ? explanation
+      : isRecord(explanation)
+        ? pickString(explanation, ["str", "text", "message"])
+        : undefined;
+  if (!template?.trim()) return undefined;
+  const param =
+    isRecord(explanation) && isRecord((explanation as Record<string, unknown>).param)
+      ? ((explanation as Record<string, unknown>).param as Record<string, unknown>)
+      : {};
+  const errData = drcErrData(rec) ?? {};
+  return template
+    .replace(/\{(\w+)\}/g, (whole, key: string) => {
+      const objectIndex = /^obj(\d+)$/.exec(key);
+      if (objectIndex) {
+        const value = rec[key];
+        const described = isRecord(value) ? describedDrcObjectText(value as Record<string, unknown>) : undefined;
+        const object = objects[Number(objectIndex[1]) - 1];
+        return described ?? (object ? formatDrcObject(object) : whole);
+      }
+      const value = errData[key] ?? rec[key] ?? param[key];
+      return typeof value === "string" || typeof value === "number" ? String(value) : whole;
+    })
+    .trim();
+}
+
+/** `{ typeName: "SMD Pad", suffix: "(CGND): TP2_1" }` → `SMD Pad (CGND): TP2_1`. */
+function describedDrcObjectText(value: Record<string, unknown>): string | undefined {
+  const text = [pickString(value, ["typeName", "type", "kind", "name"]), pickString(value, ["suffix", "text", "label"])]
+    .map((part) => part?.trim())
+    .filter(Boolean)
+    .join(" ");
+  return text || undefined;
 }
 
 // `Track (3V3): e6981`, `Hole (CGND): e1906`, `SMD Pad (CGND): TP2_1`; the kind never spans a comma.
@@ -644,7 +721,7 @@ export function flattenDrcTree(raw: unknown, maxDepth = 12): DrcTreeLeaf[] {
 /** Compact copy of a raw DRC result: deep enough to show the tree shape, small enough to return. */
 export function previewDrcRaw(value: unknown, depth = 0): unknown {
   if (value === null || value === undefined || typeof value !== "object") return value;
-  if (depth >= 8) return "[MaxDepth]";
+  if (depth >= 12) return "[MaxDepth]";
   if (Array.isArray(value)) {
     const head = value.slice(0, 3).map((item) => previewDrcRaw(item, depth + 1));
     return value.length > 3 ? [...head, `... ${value.length - 3} more`] : head;

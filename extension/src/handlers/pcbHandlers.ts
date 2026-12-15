@@ -34,6 +34,7 @@ import { inspectPcb3d, fetchPcb3dView } from "../reporting/pcb3dInspection.js";
 import type { EasyEdaApi, RpcHandler } from "../types.js";
 import {
   filterAndLimitViolations,
+  drcRecordLayerIds,
   flattenDrcTree,
   normalizeDrcViolation,
   previewDrcRaw,
@@ -191,6 +192,16 @@ async function readNativeDrcResult(
   };
 }
 
+/** Violations per DRC panel group path, e.g. `{ group: "Connection Error > CGND", count: 4 }`. */
+function countDrcGroups(violations: Array<{ group?: string[] }>): Array<{ group: string; count: number }> {
+  const counts = new Map<string, number>();
+  for (const violation of violations) {
+    const key = violation.group?.length ? violation.group.join(" > ") : "(top level)";
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return Array.from(counts, ([group, count]) => ({ group, count }));
+}
+
 /** Board layer names by `EPCB_LayerId` (inner layers may be renamed, e.g. "PWR"). */
 async function readLayerNames(eda: EasyEdaApi): Promise<Map<number, string>> {
   const names = new Map<number, string>();
@@ -307,7 +318,7 @@ export function createPcbHandlers(api: () => EasyEdaApi): Record<string, RpcHand
       });
     }
 
-    const layerNames = rawViolations.some((v) => isRecord(v) && Array.isArray((v as any).layerIds))
+    const layerNames = rawViolations.some((v) => drcRecordLayerIds(v).length > 0)
       ? await readLayerNames(eda)
       : undefined;
     const normalizedViolations = rawViolations.map((v, i) =>
@@ -439,7 +450,18 @@ export function createPcbHandlers(api: () => EasyEdaApi): Record<string, RpcHand
         "objects[].id is the id shown in the DRC panel: a primitive id (e.g. e6981) or designator_pin for pads (e.g. TP2_1); objects[].primitiveId is the EasyEDA primitive id when the record lists it."
       ],
       warnings: [...runWarnings, ...filterWarnings],
-      rawResult: previewDrcRaw(rawResult)
+      // Leaves are complete in violations[].raw; echo the raw result only when nothing could be parsed from it.
+      rawResult:
+        Array.isArray(rawResult) && rawViolations.length > 0 && source === "check_verbose"
+          ? undefined
+          : previewDrcRaw(rawResult),
+      rawSummary: Array.isArray(rawResult)
+        ? {
+            topLevelItems: rawResult.length,
+            records: normalizedViolations.length,
+            groups: countDrcGroups(normalizedViolations)
+          }
+        : undefined
     };
   }
 

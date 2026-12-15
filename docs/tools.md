@@ -542,8 +542,9 @@ Executes the native EasyEDA Pro PCB Design Rule Check (DRC) against the active b
 - **`errorsCount`** (`number`): Total error-level violations.
 - **`warningsCount`** (`number`): Total warning-level violations.
 - **`violationsReturned`** (`number`): Count of violations returned in payload after filtering and limit.
-- **`violations`** (`array`): Normalized violation objects with `id`, `rule`, `category`, `message`, `severity`, `objects` (`[{ kind, net, id }]`, e.g. `Track (3V3): e6981` → `{ kind: "Track", net: "3V3", id: "e6981" }`), `primitiveIds`, `layer`, `nets`, `coordinates` (mil), `evidence` (`actual`, `expected`, `difference`, `unit`), `errorType`, `ruleName`, `group` (DRC panel path) and `raw`. Records come from `pcb_Drc.check(strict, false, true)`, whose grouped tree is flattened; the DRC panel stays closed.
+- **`violations`** (`array`): Normalized violation objects with `id`, `rule`, `category`, `message`, `severity`, `objects` (`[{ kind, net, id, primitiveId }]`, e.g. `SMD Pad (CGND): TP2_1` → `{ kind: "SMD Pad", net: "CGND", id: "TP2_1", primitiveId: "0329b09b…" }`), `primitiveIds`, `layer`, `nets`, `coordinates` (mil), `evidence` (`actual`, `expected`, `difference`, `unit`), `errorType`, `ruleName`, `group` (DRC panel path) and `raw`. Records come from `pcb_Drc.check(strict, false, true)`, whose grouped tree is flattened; the DRC panel stays closed.
 - **`source`** (`string`): Which call produced the records: `check_verbose`, `getDrcResult` (EasyEDA returned only pass/fail), `check_object` or `check_boolean`.
+- **`rawSummary`** (`object`): `topLevelItems` of the verbose tree, parsed `records`, and `groups` (`[{ group: "Connection Error > CGND", count }]`). `rawResult` is only echoed when nothing could be parsed from it.
 - **`complete`** (`boolean | null`): `false` when EasyEDA reports rules that failed to check (`passed` is then `false`); `null` when `pcb_Drc.getDrcResult` is not available.
 - **`summary`** (`object`): Categorized counts:
   - `byRule`: Counts per rule name.

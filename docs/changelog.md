@@ -4,8 +4,9 @@ All notable changes to the EasyEDA Pro MCP server and browser extension are docu
 
 For packaged `.eext` and `.mcpb` downloads and checksums, see [GitHub Releases](https://github.com/VLab-Software/easyeda_mcp/releases).
 
-## Unreleased (Extension `0.5.4`)
+## Unreleased (Extension `0.5.5`)
 
+- fix(pcb): `easyeda_run_drc` reads the live verbose record format: `obj1`/`obj2` `{ typeName, suffix }` become `objects` (with `primitiveId` from `objs`), `explanation.str` is rendered into `message` with `{obj1}`/`{obj2}` filled in, `rule` is the check (`errData.errorType`, e.g. `No Connection`), layers come from `errData.layerIds`, and positions (`pos`, `errData.position`, EasyEDA's 10-mil unit) are converted to mil; the truncated `rawResult` echo is replaced by `rawSummary` (violations per DRC panel group)
 - fix(bridge): after re-importing the extension, an older extension instance could keep answering calls. EasyEDA shares one `sys_WebSocket` per extension and id, and `register()` ignores new callbacks while that socket is active. Each extension load now has an `instanceId`; the instance that activates or reconnects last records itself in the extension user config, closes the shared socket and registers again, and older instances (0.5.4+) retire: no heartbeat, no answers, no reconnect
 - fix(bridge): the server addresses each call to the instance that said hello last (`targetInstanceId`), ignores status updates and answers from other instances, reports `instanceId` and `lastResponder` in `easyeda_live_status`, and explains a timeout when only a stale instance answered (server change: needs a rebuild and restart)
 - fix(pcb): `easyeda_run_drc` returns the real violation list: it calls `pcb_Drc.check(strict, false, true)` (verbose records, no DRC panel), flattens EasyEDA's grouped tree and normalizes each record into `rule`, `category`, `objects[{kind, net, id}]`, `layer` and `message`; `pcb_Drc.getDrcResult()` (EasyEDA 4.1.93+) supplies records when only pass/fail comes back and marks incomplete runs as not passed

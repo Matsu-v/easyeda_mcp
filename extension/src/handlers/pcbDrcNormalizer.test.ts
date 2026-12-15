@@ -331,6 +331,83 @@ describe("pcbDrcNormalizer", () => {
       expect(fromErrData.coordinates).toEqual({ x: 100, y: -25 });
     });
 
+    it("renders the explanation of a live verbose record into message, with rule, layer and position", () => {
+      // violations[0].raw from easyeda_run_drc on the live board, 15 Dec 15:22 (group ["Connection Error", "CGND"]).
+      const raw = {
+        visible: true,
+        errorType: "Connection Error",
+        errorObjType: "SMD Pad",
+        ruleName: "Common",
+        obj1: { typeName: "SMD Pad", suffix: "(CGND): TP2_1" },
+        isFree: false,
+        net: "CGND",
+        explanation: {
+          str: "{obj1} is disconnected from other objects of the same network",
+          param: { obj1: "Object 1", type: "ConnectError" },
+          errData: {
+            globalIndex: "err4",
+            position: { x: 2075.0845, y: -372.51165 },
+            name: "Common",
+            obj1: "0329b09b31cc51d0e6",
+            obj1Type: "SMD Pad",
+            net: "CGND",
+            isFree: false,
+            layerIds: [2],
+            errorType: "No Connection",
+            obj1Suffix: "(CGND): TP2_1"
+          }
+        },
+        objs: ["0329b09b31cc51d0e6"],
+        globalIndex: "err4",
+        pos: { x: 2075.0845, y: -372.51165 },
+        parentId: "DRCTab|_|Errors|_|Connection Error|_|CGND"
+      };
+      const v = normalizeDrcViolation(raw, 0, { group: ["Connection Error", "CGND (4)"] });
+
+      expect(v.message).toBe(
+        "Connection Error, CGND, Common, SMD Pad (CGND): TP2_1 is disconnected from other objects of the same network"
+      );
+      expect(v.id).toBe("err4");
+      expect(v.rule).toBe("No Connection");
+      expect(v.category).toBe("Connection");
+      expect(v.errorType).toBe("Connection Error");
+      expect(v.ruleName).toBe("Common");
+      expect(v.group).toEqual(["Connection Error", "CGND"]);
+      expect(v.layer).toBe("BottomLayer");
+      expect(v.layerIds).toEqual([2]);
+      expect(v.nets).toEqual(["CGND"]);
+      expect(v.objects).toEqual([{ kind: "SMD Pad", net: "CGND", id: "TP2_1", primitiveId: "0329b09b31cc51d0e6" }]);
+      expect(v.primitiveIds).toEqual(["0329b09b31cc51d0e6"]);
+      expect(v.coordinates?.x).toBeCloseTo(20750.845, 2);
+      expect(v.coordinates?.y).toBeCloseTo(-3725.1165, 2);
+    });
+
+    it("fills {obj2} and other placeholders, and reads a via on the multi layer", () => {
+      const v = normalizeDrcViolation(
+        {
+          errorType: "Clearance Error",
+          ruleName: "copperThickness1oz",
+          obj1: { typeName: "Track", suffix: "(3V3): e6981" },
+          obj2: { typeName: "Via", suffix: "(CGND): e1558" },
+          explanation: {
+            str: "{obj1} to {obj2}: distance {clearance}mil, should be >= {minDistance}mil {unknown}",
+            errData: { errorType: "Via to Track", layerIds: [12], clearance: 2, minDistance: 6.93 }
+          },
+          objs: ["p1", "p2"]
+        },
+        0,
+        { group: ["Clearance Error"] }
+      );
+      expect(v.message).toBe(
+        "Clearance Error, copperThickness1oz, Track (3V3): e6981 to Via (CGND): e1558: distance 2mil, should be >= 6.93mil {unknown}"
+      );
+      expect(v.rule).toBe("Via to Track");
+      expect(v.category).toBe("Clearance");
+      expect(v.layer).toBe("Multi");
+      expect(v.objects?.map((o) => o.primitiveId)).toEqual(["p1", "p2"]);
+      expect(v.evidence).toMatchObject({ actual: 2, expected: 6.93 });
+    });
+
     it("names layers from EPCB_LayerId when board names are unknown", () => {
       const v = normalizeDrcViolation(
         { errorType: "Hole to Track", layerIds: [1, 16], obj1: "e1", obj1Type: "Track", explanation: "" },
