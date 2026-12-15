@@ -1,7 +1,39 @@
+import { verifyProperties } from "./writeVerification.js";
+import { normalizePcbTrack, normalizePcbVia } from "./pcbTrackViaMutations.js";
+import { primitiveState } from "../helpers.js";
+import { mmToMil } from "../pcbUnits.js";
 import { apiError, isRecord, numeric, optionalCall, toArray } from "../helpers.js";
 import { assertDocumentTargetMatch, extractDocumentIdentity } from "../identity.js";
 import { extensionMutations } from "./mutationManager.js";
 import type { EasyEdaApi } from "../types.js";
+
+function jsonUnitScale(json: Record<string, any>): number {
+  const unit = String(json.unit ?? json.units ?? "mm")
+    .trim()
+    .toLowerCase();
+  const scales: Record<string, number> = { mm: 1, mil: 0.0254, inch: 25.4, um: 0.001 };
+  if (!Object.prototype.hasOwnProperty.call(scales, unit))
+    throw apiError("unsupported_unit", `Unsupported import unit '${unit}'.`);
+  return scales[unit];
+}
+
+function scaleParsedGeometry(data: ParsedExternalData, scale: number): ParsedExternalData {
+  const scaleFields = <T extends object>(item: T, keys: string[]): T =>
+    Object.fromEntries(
+      Object.entries(item).map(([key, value]) => [
+        key,
+        keys.includes(key) && typeof value === "number" ? value * scale : value
+      ])
+    ) as T;
+  return {
+    ...data,
+    tracks: data.tracks.map((item) => scaleFields(item, ["startX", "startY", "endX", "endY", "width"])),
+    vias: data.vias.map((item) => scaleFields(item, ["x", "y", "diameter", "hole"])),
+    placements: data.placements.map((item) => scaleFields(item, ["x", "y"])),
+    lines: data.lines.map((item) => scaleFields(item, ["startX", "startY", "endX", "endY"])),
+    boundingBox: scaleFields(data.boundingBox, ["minX", "minY", "maxX", "maxY"])
+  };
+}
 
 export type ExternalImportFormat = "specctra_ses" | "easyeda_router_json" | "easyeda_layout_json" | "dxf";
 
@@ -289,7 +321,7 @@ export function parseEasyEdaRouterJson(
     const layer = resolveLayerId(route.layer as any, layerMapping, 1);
     layersSet.add(String(layer));
 
-    const width = numeric(route.width) ?? 0.25;
+    const width = numeric(route.width) ?? 0.25 / jsonUnitScale(json);
 
     // Point sequence
     if (Array.isArray(route.points) && route.points.length >= 2) {
@@ -354,28 +386,31 @@ export function parseEasyEdaRouterJson(
         net,
         x,
         y,
-        diameter: numeric(via.diameter) ?? 0.6,
-        hole: numeric(via.hole ?? via.holeDiameter) ?? 0.3
+        diameter: numeric(via.diameter) ?? 0.6 / jsonUnitScale(json),
+        hole: numeric(via.hole ?? via.holeDiameter) ?? 0.3 / jsonUnitScale(json)
       });
     }
   }
 
-  return {
-    format: "easyeda_router_json",
-    tracks,
-    vias,
-    placements: [],
-    lines: [],
-    nets: Array.from(netsSet),
-    layers: Array.from(layersSet),
-    boundingBox: {
-      minX: minX === Infinity ? 0 : minX,
-      minY: minY === Infinity ? 0 : minY,
-      maxX: maxX === -Infinity ? 0 : maxX,
-      maxY: maxY === -Infinity ? 0 : maxY
+  return scaleParsedGeometry(
+    {
+      format: "easyeda_router_json",
+      tracks,
+      vias,
+      placements: [],
+      lines: [],
+      nets: Array.from(netsSet),
+      layers: Array.from(layersSet),
+      boundingBox: {
+        minX: minX === Infinity ? 0 : minX,
+        minY: minY === Infinity ? 0 : minY,
+        maxX: maxX === -Infinity ? 0 : maxX,
+        maxY: maxY === -Infinity ? 0 : maxY
+      },
+      totalPrimitives: tracks.length + vias.length
     },
-    totalPrimitives: tracks.length + vias.length
-  };
+    jsonUnitScale(json)
+  );
 }
 
 /**
@@ -431,22 +466,25 @@ export function parseEasyEdaLayoutJson(
     });
   }
 
-  return {
-    format: "easyeda_layout_json",
-    tracks: [],
-    vias: [],
-    placements,
-    lines: [],
-    nets: [],
-    layers: Array.from(layersSet),
-    boundingBox: {
-      minX: minX === Infinity ? 0 : minX,
-      minY: minY === Infinity ? 0 : minY,
-      maxX: maxX === -Infinity ? 0 : maxX,
-      maxY: maxY === -Infinity ? 0 : maxY
+  return scaleParsedGeometry(
+    {
+      format: "easyeda_layout_json",
+      tracks: [],
+      vias: [],
+      placements,
+      lines: [],
+      nets: [],
+      layers: Array.from(layersSet),
+      boundingBox: {
+        minX: minX === Infinity ? 0 : minX,
+        minY: minY === Infinity ? 0 : minY,
+        maxX: maxX === -Infinity ? 0 : maxX,
+        maxY: maxY === -Infinity ? 0 : maxY
+      },
+      totalPrimitives: placements.length
     },
-    totalPrimitives: placements.length
-  };
+    jsonUnitScale(json)
+  );
 }
 
 /**
@@ -480,6 +518,14 @@ export function parseDxf(
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter((l) => l.length > 0);
+  let dxfScale = 1;
+  const unitIndex = linesRaw.indexOf("$INSUNITS");
+  if (unitIndex >= 0 && linesRaw[unitIndex + 1] === "70") {
+    const code = Number(linesRaw[unitIndex + 2]);
+    const scales: Record<number, number> = { 0: 1, 1: 25.4, 2: 304.8, 4: 1, 5: 10, 6: 1000, 9: 0.0254, 13: 0.001 };
+    if (!(code in scales)) throw apiError("unsupported_unit", `Unsupported DXF INSUNITS value '${code}'.`);
+    dxfScale = scales[code];
+  }
   let i = 0;
 
   while (i < linesRaw.length) {
@@ -592,22 +638,25 @@ export function parseDxf(
     i += 2;
   }
 
-  return {
-    format: "dxf",
-    tracks: [],
-    vias: [],
-    placements: [],
-    lines,
-    nets: [],
-    layers: Array.from(layersSet),
-    boundingBox: {
-      minX: minX === Infinity ? 0 : minX,
-      minY: minY === Infinity ? 0 : minY,
-      maxX: maxX === -Infinity ? 0 : maxX,
-      maxY: maxY === -Infinity ? 0 : maxY
+  return scaleParsedGeometry(
+    {
+      format: "dxf",
+      tracks: [],
+      vias: [],
+      placements: [],
+      lines,
+      nets: [],
+      layers: Array.from(layersSet),
+      boundingBox: {
+        minX: minX === Infinity ? 0 : minX,
+        minY: minY === Infinity ? 0 : minY,
+        maxX: maxX === -Infinity ? 0 : maxX,
+        maxY: maxY === -Infinity ? 0 : maxY
+      },
+      totalPrimitives: lines.length
     },
-    totalPrimitives: lines.length
-  };
+    dxfScale
+  );
 }
 
 /**
@@ -678,6 +727,8 @@ export async function preparePcbExternalImportMutation(
   let initialTracksCount = 0;
   if (eda.pcb_PrimitiveTrack?.getAll) {
     initialTracksCount = toArray(await optionalCall(() => eda.pcb_PrimitiveTrack.getAll())).length;
+  } else if (eda.pcb_PrimitiveLine?.getAll) {
+    initialTracksCount = toArray(await eda.pcb_PrimitiveLine.getAll()).length;
   }
   let initialViasCount = 0;
   if (eda.pcb_PrimitiveVia?.getAll) {
@@ -703,6 +754,7 @@ export async function preparePcbExternalImportMutation(
     linesToCreate: parsed.lines.length,
     netsAffected: parsed.nets,
     layersAffected: parsed.layers,
+    unit: "mm",
     boundingBox: parsed.boundingBox,
     totalPrimitivesToImport: parsed.totalPrimitives,
     impact: `Import ${parsed.totalPrimitives} external primitives (${parsed.tracks.length} tracks, ${parsed.vias.length} vias, ${parsed.placements.length} placements, ${parsed.lines.length} lines) onto active PCB.`,
@@ -764,7 +816,7 @@ export async function preparePcbExternalImportMutation(
 export async function executePcbExternalImportMutation(
   api: () => EasyEdaApi,
   op: Record<string, any>,
-  expectedBefore?: unknown
+  _expectedBefore?: unknown
 ): Promise<{ executed: true; readback: Record<string, unknown> }> {
   const eda = api();
   const parsedData = (op.parsedData ?? op.operation?.parsedData) as ParsedExternalData;
@@ -778,6 +830,18 @@ export async function executePcbExternalImportMutation(
   const createdViaIds: string[] = [];
   const createdLineIds: string[] = [];
   const modifiedComponents: string[] = [];
+  const expectedTracks = new Map<string, Record<string, unknown>>();
+  const expectedVias = new Map<string, Record<string, unknown>>();
+  const expectedLines = new Map<string, Record<string, unknown>>();
+  const expectedPlacements = new Map<string, Record<string, unknown>>();
+  const remember = (id: unknown, map: Map<string, Record<string, unknown>>, props: Record<string, unknown>) => {
+    if (!id || map.has(String(id)))
+      throw apiError(
+        "write_readback_unknown",
+        "Readback verification failed: creation did not return a unique primitive ID."
+      );
+    map.set(String(id), props);
+  };
 
   // 1. Execute layout placements
   if (parsedData.placements.length > 0) {
@@ -793,13 +857,22 @@ export async function executePcbExternalImportMutation(
     }
 
     for (const plc of parsedData.placements) {
+      if (!compMap.has(plc.designator.toUpperCase()))
+        throw apiError("component_not_found", `Import component ${plc.designator} was not found.`);
+    }
+    for (const plc of parsedData.placements) {
       const targetComp = compMap.get(plc.designator.toUpperCase());
       if (targetComp) {
         const primId = targetComp.getState_PrimitiveId?.() ?? targetComp.primitiveId ?? targetComp.id;
-        await eda.pcb_PrimitiveComponent.modify({
-          primitiveId: primId,
-          x: plc.x,
-          y: plc.y,
+        await eda.pcb_PrimitiveComponent.modify(primId, {
+          x: mmToMil(plc.x),
+          y: mmToMil(plc.y),
+          rotation: plc.rotation ?? targetComp.getState_Rotation?.() ?? 0,
+          layer: plc.layer ?? targetComp.getState_Layer?.() ?? 1
+        });
+        expectedPlacements.set(String(primId), {
+          x: mmToMil(plc.x),
+          y: mmToMil(plc.y),
           rotation: plc.rotation ?? targetComp.getState_Rotation?.() ?? 0,
           layer: plc.layer ?? targetComp.getState_Layer?.() ?? 1
         });
@@ -810,21 +883,41 @@ export async function executePcbExternalImportMutation(
 
   // 2. Execute tracks creation
   if (parsedData.tracks.length > 0) {
-    if (!eda.pcb_PrimitiveTrack?.create) {
+    if (!eda.pcb_PrimitiveTrack?.create && !eda.pcb_PrimitiveLine?.create) {
       throw apiError("api_unavailable", "PCB track creation API (pcb_PrimitiveTrack.create) is unavailable.");
     }
     for (const trk of parsedData.tracks) {
-      const res = await eda.pcb_PrimitiveTrack.create({
+      const res = eda.pcb_PrimitiveTrack?.create
+        ? await eda.pcb_PrimitiveTrack.create({
+            net: trk.net,
+            layer: trk.layer,
+            startX: mmToMil(trk.startX),
+            startY: mmToMil(trk.startY),
+            endX: mmToMil(trk.endX),
+            endY: mmToMil(trk.endY),
+            lineWidth: mmToMil(trk.width)
+          })
+        : await eda.pcb_PrimitiveLine.create(
+            trk.net ?? "",
+            trk.layer,
+            mmToMil(trk.startX),
+            mmToMil(trk.startY),
+            mmToMil(trk.endX),
+            mmToMil(trk.endY),
+            mmToMil(trk.width),
+            false
+          );
+      const id = typeof res === "string" ? res : (res?.getState_PrimitiveId?.() ?? res?.primitiveId ?? res?.id);
+      remember(id, expectedTracks, {
         net: trk.net,
         layer: trk.layer,
-        startX: trk.startX,
-        startY: trk.startY,
-        endX: trk.endX,
-        endY: trk.endY,
-        lineWidth: trk.width
+        startX: mmToMil(trk.startX),
+        startY: mmToMil(trk.startY),
+        endX: mmToMil(trk.endX),
+        endY: mmToMil(trk.endY),
+        lineWidth: mmToMil(trk.width)
       });
-      const id = typeof res === "string" ? res : (res?.primitiveId ?? res?.id);
-      if (id) createdTrackIds.push(String(id));
+      createdTrackIds.push(String(id));
     }
   }
 
@@ -834,73 +927,97 @@ export async function executePcbExternalImportMutation(
       throw apiError("api_unavailable", "PCB via creation API (pcb_PrimitiveVia.create) is unavailable.");
     }
     for (const v of parsedData.vias) {
-      const res = await eda.pcb_PrimitiveVia.create({
+      const res = await eda.pcb_PrimitiveVia.create(
+        v.net ?? "",
+        mmToMil(v.x),
+        mmToMil(v.y),
+        mmToMil(v.hole),
+        mmToMil(v.diameter)
+      );
+      const id = typeof res === "string" ? res : (res?.getState_PrimitiveId?.() ?? res?.primitiveId ?? res?.id);
+      remember(id, expectedVias, {
         net: v.net,
-        x: v.x,
-        y: v.y,
-        diameter: v.diameter,
-        holeDiameter: v.hole
+        x: mmToMil(v.x),
+        y: mmToMil(v.y),
+        holeDiameter: mmToMil(v.hole),
+        diameter: mmToMil(v.diameter)
       });
-      const id = typeof res === "string" ? res : (res?.primitiveId ?? res?.id);
-      if (id) createdViaIds.push(String(id));
+      createdViaIds.push(String(id));
     }
   }
 
   // 4. Execute CAD / DXF lines creation
   if (parsedData.lines.length > 0) {
-    const lineCreateFn = eda.pcb_PrimitiveLine?.create ?? eda.pcb_PrimitiveTrack?.create;
-    if (!lineCreateFn) {
+    if (!eda.pcb_PrimitiveLine?.create && !eda.pcb_PrimitiveTrack?.create) {
       throw apiError("api_unavailable", "PCB line creation API (pcb_PrimitiveLine.create) is unavailable.");
     }
     for (const ln of parsedData.lines) {
-      const res = await lineCreateFn({
+      const res = eda.pcb_PrimitiveLine?.create
+        ? await eda.pcb_PrimitiveLine.create(
+            "",
+            ln.layer,
+            mmToMil(ln.startX),
+            mmToMil(ln.startY),
+            mmToMil(ln.endX),
+            mmToMil(ln.endY),
+            mmToMil(0.2),
+            false
+          )
+        : await eda.pcb_PrimitiveTrack.create({
+            layer: ln.layer,
+            startX: mmToMil(ln.startX),
+            startY: mmToMil(ln.startY),
+            endX: mmToMil(ln.endX),
+            endY: mmToMil(ln.endY),
+            lineWidth: mmToMil(0.2)
+          });
+      const id = typeof res === "string" ? res : (res?.getState_PrimitiveId?.() ?? res?.primitiveId ?? res?.id);
+      remember(id, expectedLines, {
         layer: ln.layer,
-        startX: ln.startX,
-        startY: ln.startY,
-        endX: ln.endX,
-        endY: ln.endY,
-        lineWidth: 0.2
+        startX: mmToMil(ln.startX),
+        startY: mmToMil(ln.startY),
+        endX: mmToMil(ln.endX),
+        endY: mmToMil(ln.endY),
+        lineWidth: mmToMil(0.2)
       });
-      const id = typeof res === "string" ? res : (res?.primitiveId ?? res?.id);
-      if (id) createdLineIds.push(String(id));
+      createdLineIds.push(String(id));
     }
   }
 
-  // 5. Readback verification: strictly query editor state to verify primitives were created
-  let finalTracksCount = 0;
-  if (eda.pcb_PrimitiveTrack?.getAll) {
-    finalTracksCount = toArray(await optionalCall(() => eda.pcb_PrimitiveTrack.getAll())).length;
+  // Returned IDs alone do not prove that the editor persisted a write.
+  const verifyList = (
+    raw: unknown[],
+    expected: Map<string, Record<string, unknown>>,
+    normalize: (value: unknown) => any
+  ) => {
+    const items = raw.map(normalize).filter(Boolean);
+    for (const [id, props] of expected) {
+      const actual = items.find((item) => item.primitiveId === id);
+      if (!actual)
+        throw apiError("write_readback_unknown", `Readback verification failed: imported primitive ${id} is missing.`);
+      verifyProperties(actual, props);
+    }
+  };
+  const trackApi = eda.pcb_PrimitiveTrack?.getAll ? eda.pcb_PrimitiveTrack : eda.pcb_PrimitiveLine;
+  const rawTracks = trackApi?.getAll ? toArray(await trackApi.getAll()) : [];
+  const rawVias = eda.pcb_PrimitiveVia?.getAll ? toArray(await eda.pcb_PrimitiveVia.getAll()) : [];
+  const rawLines = eda.pcb_PrimitiveLine?.getAll ? toArray(await eda.pcb_PrimitiveLine.getAll()) : rawTracks;
+  verifyList(rawTracks, expectedTracks, normalizePcbTrack);
+  verifyList(rawVias, expectedVias, normalizePcbVia);
+  verifyList(rawLines, expectedLines, normalizePcbTrack);
+  if (expectedPlacements.size) {
+    verifyList(toArray(await eda.pcb_PrimitiveComponent.getAll()), expectedPlacements, primitiveState);
   }
-  let finalViasCount = 0;
-  if (eda.pcb_PrimitiveVia?.getAll) {
-    finalViasCount = toArray(await optionalCall(() => eda.pcb_PrimitiveVia.getAll())).length;
-  }
-
-  const expectedTracks = parsedData.tracks.length;
-  const expectedVias = parsedData.vias.length;
-
-  const beforeObj = isRecord(expectedBefore) ? expectedBefore : {};
-  const beforeTracks = numeric(beforeObj.totalTracks) ?? 0;
-  const beforeVias = numeric(beforeObj.totalVias) ?? 0;
-
-  // Verify that newly created items are accounted for
-  if (
-    (expectedTracks > 0 && finalTracksCount < beforeTracks + expectedTracks && createdTrackIds.length === 0) ||
-    (expectedVias > 0 && finalViasCount < beforeVias + expectedVias && createdViaIds.length === 0)
-  ) {
-    throw apiError(
-      "readback_incomplete",
-      `Readback verification failed: expected tracks >= ${beforeTracks + expectedTracks} (found ${finalTracksCount}) and vias >= ${beforeVias + expectedVias} (found ${finalViasCount}). External import may have failed silently.`
-    );
-  }
+  const finalTracksCount = rawTracks.length;
+  const finalViasCount = rawVias.length;
 
   return {
     executed: true,
     readback: {
       format,
-      createdTracksCount: createdTrackIds.length > 0 ? createdTrackIds.length : expectedTracks,
-      createdViasCount: createdViaIds.length > 0 ? createdViaIds.length : expectedVias,
-      createdLinesCount: createdLineIds.length > 0 ? createdLineIds.length : parsedData.lines.length,
+      createdTracksCount: createdTrackIds.length,
+      createdViasCount: createdViaIds.length,
+      createdLinesCount: createdLineIds.length,
       modifiedComponentsCount: modifiedComponents.length,
       totalImportedPrimitives: parsedData.totalPrimitives,
       finalTracksTotal: finalTracksCount,

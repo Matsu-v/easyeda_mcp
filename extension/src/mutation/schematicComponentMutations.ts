@@ -3,6 +3,9 @@ import { assertDocumentTargetMatch, extractDocumentIdentity } from "../identity.
 import { extensionMutations } from "./mutationManager.js";
 import type { EasyEdaApi } from "../types.js";
 import type { MutationRecord } from "../../../src/mutation/contracts.js";
+import { isComponentPort, portState } from "./schematicPortAdapter.js";
+import { prepareSchematicPortMutation } from "./schematicPortBusMutations.js";
+import { verifyProperties } from "./writeVerification.js";
 
 export type ResolvedComponent = {
   primitiveId: string;
@@ -24,7 +27,8 @@ export async function findComponentInSchematic(api: () => EasyEdaApi, identifier
   const trimmed = identifier.trim();
   const upper = trimmed.toUpperCase();
 
-  for (const raw of rawComponents) {
+  for (const nativeRaw of rawComponents) {
+    const raw = portState(nativeRaw);
     if (!isRecord(raw)) continue;
     const primitiveId = String(raw.primitiveId ?? raw.id ?? raw.uuid ?? "").trim();
     const designator = String(raw.designator ?? raw.name ?? raw.displayName ?? raw.prefix ?? "").trim();
@@ -240,6 +244,28 @@ export async function prepareSchematicComponentMutation(
     if (isNumber(params.rotation)) properties.rotation = Number(params.rotation);
     if (typeof params.mirror === "boolean") properties.mirror = params.mirror;
 
+    if (isComponentPort(comp.raw)) {
+      const unsupported = Object.keys(properties).filter((key) => !["net", "name", "x", "y", "rotation"].includes(key));
+      if (
+        unsupported.length ||
+        (properties.net !== undefined && properties.name !== undefined && properties.net !== properties.name)
+      ) {
+        throw apiError(
+          "capability_unavailable",
+          "Use the schematic port tool to edit this net port; the requested component properties are unsupported."
+        );
+      }
+      return prepareSchematicPortMutation(api, {
+        action: "modifyPort",
+        portId: comp.primitiveId,
+        name: properties.net ?? properties.name,
+        x: properties.x,
+        y: properties.y,
+        rotation: properties.rotation,
+        target: currentTarget
+      });
+    }
+
     const changedKeys = Object.keys(properties);
     if (changedKeys.length === 0) {
       throw apiError("invalid_params", "No properties provided to update.");
@@ -260,6 +286,9 @@ export async function prepareSchematicComponentMutation(
       rotation: comp.rotation,
       mirror: comp.mirror
     };
+    for (const key of changedKeys) {
+      if (!(key in before)) before[key] = (comp as Record<string, unknown>)[key] ?? comp.raw[key];
+    }
 
     const requestedAfter: Record<string, unknown> = {
       ...before,
@@ -480,19 +509,19 @@ export async function executeSchematicComponentMutation(
 
     // Readback verification
     const readback = await findComponentInSchematic(api, op.primitiveId);
-    if (op.properties.designator && readback.designator !== op.properties.designator) {
-      throw apiError(
-        "readback_verification_failed",
-        `Designator update mismatch: expected '${op.properties.designator}', got '${readback.designator}'.`
-      );
-    }
+    verifyProperties({ ...readback.raw, ...readback }, op.properties);
 
     return {
       executed: true,
       readback: {
         primitiveId: readback.primitiveId,
         designator: readback.designator,
-        properties: op.properties,
+        properties: Object.fromEntries(
+          Object.keys(op.properties).map((key) => [
+            key,
+            ({ ...readback.raw, ...readback } as Record<string, unknown>)[key]
+          ])
+        ),
         verified: true
       }
     };
@@ -507,7 +536,8 @@ export async function executeSchematicComponentMutation(
     try {
       await findComponentInSchematic(api, op.primitiveId);
       exists = true;
-    } catch {
+    } catch (error) {
+      if ((error as { code?: string })?.code !== "component_not_found") throw error;
       exists = false;
     }
 

@@ -23,6 +23,27 @@ For packaged `.eext` and `.mcpb` downloads and checksums, see [GitHub Releases](
 - feat(pcb): `fillType` accepts `solid`, `90grid`/`hatched`, `45grid` and `fill` (static copper fill); pour options `pourName`, `pourPriority`, `preserveSilos`, `lineWidth`, `primitiveLock` and `rebuild` go in `properties`; rebuild can target one pour, one layer or the whole board
 - feat(extension): `easyeda_get_context` reports `pcb_PrimitivePour.*`, `pcb_PrimitiveFill.*`, `pcb_MathPolygon.createPolygon` and derived `copperZone.*` capabilities
 
+## Unreleased
+
+- Re-read mutation baselines under the execution lock and query the active document again after writes. Block stale previews and preserve uncertain write outcomes without replaying them.
+- Read component SDK getters when listing/searching native primitives. Fix the legacy PCB net-name API fallback.
+- Require returned primitive IDs and verify persisted properties for track/via writes and external imports; stop reusing existing copper zones or keepouts as evidence of creation.
+- Report routing completeness as unknown when native connectivity evidence is unavailable, including in net reports. Copper zones, segment counts and positive trace length no longer imply a fully connected net.
+- Reject unsupported via start/end layers and invalid dimensions before writing. Fix the extension's ES2020 typecheck.
+- Save the active document through its correct API and honor failed saves. Send only real File/Blob data to file export. Reject malformed RPC parameters and inherited handler names.
+- Navigate schematic canvases through schematic/editor APIs even when PCB APIs are also present, and honor native navigation failures.
+
+- Expand schematic ERC groups into individual violations with correct error/warning counts, native descriptions or known-rule explanations, and affected primitive, pin, sheet and net references. Explicitly flag missing detail/count data instead of inventing a violation for boolean-only SDK results.
+
+- Fix native positional argument order for PCB line and via creation, including external routing imports (#58).
+- Discover component-backed schematic net ports and rename their native net state when supported; reject unsupported edits during preparation and verify updated values on readback (#56).
+- Route net-port updates from the component tool through the port adapter instead of generic component modification.
+- Correct track, via and component-move tool descriptions to use native PCB mil units; use 10 mil track width and 24/12 mil via diameter/drill defaults.
+- Export real native project archives instead of fabricated metadata bundles, and await project metadata.
+- Request verbose native DRC, flatten grouped violations and reject incomplete checks.
+- Detect native pours and copper fills; resolve the board outline to layer 11 and support straight native outline polylines.
+- Do not report missing schematic pin data as zero pins, or unavailable schematic net enumeration as PCB-only nets.
+
 ## `1.4.1` (Extension `0.5.1`)
 
 - feat: reconcile single-page snapshots with native Protel2 netlists

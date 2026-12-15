@@ -61,7 +61,7 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
       "Analyzes the PCB routing status, total nets, completion percentage, unrouted net connections (ratsnest), and optional net lengths.",
     method: "getRoutingStatus",
     inputSchema: {
-      includeNetLengths: z.boolean().default(false).describe("Include calculated track length for each net."),
+      includeNetLengths: z.boolean().default(false).describe("Include calculated track length for each net in mm."),
       timeoutMs: DefaultTimeoutSchema.default(30_000)
     },
     summary: "Fetched EasyEDA Pro PCB routing status."
@@ -71,7 +71,7 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
     name: "easyeda_list_pcb_components",
     title: "List PCB components",
     description:
-      "Lists normalized PCB components with designator, footprint, placement layer, coordinates, and rotation angle.",
+      "Lists normalized PCB components with designator, footprint, placement layer, coordinates in mil, and rotation angle.",
     method: "listPcbComponents",
     inputSchema: {
       query: z
@@ -94,7 +94,7 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
     name: "easyeda_get_pcb_pads",
     title: "Get PCB pads and pin connections",
     description:
-      "Inspects PCB pads (both component footprint pins and free pads) with net connections, layers, drill sizes, shapes, and coordinates.",
+      "Inspects PCB pads (both component footprint pins and free pads) with net connections, layers, drill sizes, shapes, and coordinates. Coordinates and dimensions are in mil.",
     method: "getPcbPads",
     inputSchema: {
       component: z
@@ -127,10 +127,10 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
       inputSchema: {
         action: z.enum(["move", "rotate", "flip", "delete"]).describe("PCB component transform action to perform"),
         component: z.string().min(1).describe("Target component designator (e.g. 'U1', 'R3') or primitive ID"),
-        x: z.number().optional().describe("Absolute X target coordinate in mm (for move)"),
-        y: z.number().optional().describe("Absolute Y target coordinate in mm (for move)"),
-        dx: z.number().optional().describe("Relative X delta offset in mm (for move)"),
-        dy: z.number().optional().describe("Relative Y delta offset in mm (for move)"),
+        x: z.number().optional().describe("Absolute X target coordinate in mil (for move)"),
+        y: z.number().optional().describe("Absolute Y target coordinate in mil (for move)"),
+        dx: z.number().optional().describe("Relative X delta offset in mil (for move)"),
+        dy: z.number().optional().describe("Relative Y delta offset in mil (for move)"),
         rotation: z.number().optional().describe("Absolute rotation angle in degrees (for rotate)"),
         dRotation: z.number().optional().describe("Relative rotation angle increment in degrees (for rotate)"),
         layer: z.enum(["top", "bottom"]).optional().describe("Explicit target layer/side for flip"),
@@ -174,7 +174,7 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
     name: "easyeda_get_board_outline",
     title: "Inspect PCB Board Outline",
     description:
-      "Inspects the board outline boundary, bounding box (minX, minY, maxX, maxY, width, height), perimeter, estimated area, loop closure status, and segments on the active PCB.",
+      "Inspects the board outline boundary, bounding box (minX, minY, maxX, maxY, width, height), perimeter, estimated area, loop closure status, and segments on the active PCB. Coordinates, lengths and line widths are in mm; estimated area is in mm². Raw primitive payloads retain native mil units.",
     method: "getBoardOutline",
     inputSchema: {
       includeSegments: z.boolean().default(true).describe("Include individual segment coordinates and primitives."),
@@ -390,7 +390,7 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
     name: "easyeda_get_pcb_tracks",
     title: "Get PCB tracks",
     description:
-      "Lists and inspects copper tracks and traces on the active PCB layout with net, layer, geometry coordinates, width, and calculated length.",
+      "Lists and inspects copper tracks and traces on the active PCB layout with net, layer, geometry coordinates, width, and calculated length, all in mil.",
     method: "getPcbTracks",
     inputSchema: {
       net: z.string().min(1).optional().describe("Optional filter by net name (e.g. 'GND', 'VCC')."),
@@ -411,7 +411,7 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
     name: "easyeda_get_pcb_vias",
     title: "Get PCB vias",
     description:
-      "Lists and inspects vias on the active PCB layout with net, center coordinates (x, y in mm), outer diameter, hole/drill diameter, and layers.",
+      "Lists and inspects vias on the active PCB layout with net, center coordinates (x, y in mil), outer diameter, hole/drill diameter, and layers.",
     method: "getPcbVias",
     inputSchema: {
       net: z.string().min(1).optional().describe("Optional filter by net name (e.g. 'GND', 'VCC')."),
@@ -440,15 +440,15 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
           .union([z.string(), z.number()])
           .optional()
           .describe("Placement layer for created track (default: 1 / TopLayer)."),
-        startX: z.number().optional().describe("Start X coordinate in mm (for track creation)."),
-        startY: z.number().optional().describe("Start Y coordinate in mm (for track creation)."),
-        endX: z.number().optional().describe("End X coordinate in mm (for track creation)."),
-        endY: z.number().optional().describe("End Y coordinate in mm (for track creation)."),
-        lineWidth: z.number().positive().optional().describe("Track line width in mm (default: 0.254)."),
-        x: z.number().optional().describe("Center X coordinate in mm (for via creation)."),
-        y: z.number().optional().describe("Center Y coordinate in mm (for via creation)."),
-        diameter: z.number().positive().optional().describe("Via outer diameter in mm (default: 0.6)."),
-        holeDiameter: z.number().positive().optional().describe("Via drill hole diameter in mm (default: 0.3)."),
+        startX: z.number().optional().describe("Start X coordinate in mil (for track creation)."),
+        startY: z.number().optional().describe("Start Y coordinate in mil (for track creation)."),
+        endX: z.number().optional().describe("End X coordinate in mil (for track creation)."),
+        endY: z.number().optional().describe("End Y coordinate in mil (for track creation)."),
+        lineWidth: z.number().positive().optional().describe("Track line width in mil (default: 10)."),
+        x: z.number().optional().describe("Center X coordinate in mil (for via creation)."),
+        y: z.number().optional().describe("Center Y coordinate in mil (for via creation)."),
+        diameter: z.number().positive().optional().describe("Via outer diameter in mil (default: 24)."),
+        holeDiameter: z.number().positive().optional().describe("Via drill hole diameter in mil (default: 12)."),
         properties: z
           .record(z.string(), z.unknown())
           .optional()
@@ -556,7 +556,7 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
           .min(1)
           .optional()
           .describe(
-            "Primitive ID of copper zone to modify, delete, or rebuild. For rebuild it may be a plane zone id (refilled through its layer)."
+            "Primitive ID of the copper pour or fill to modify, delete, or rebuild. For rebuild it may be a plane zone id (refilled through its layer); omit both zoneId and layer to refill every pour on the board."
           ),
         keepoutId: z.string().min(1).optional().describe("Primitive ID of keepout to modify or delete."),
         net: z.string().min(1).optional().describe("Net name for copper zone creation (e.g. 'GND', 'VCC')."),
@@ -569,18 +569,33 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
         points: z
           .array(z.object({ x: z.number(), y: z.number() }))
           .optional()
-          .describe("Array of boundary vertices ({ x, y } in mm). Minimum 3 vertices."),
-        x: z.number().optional().describe("Shortcut start X coordinate in mm for rectangular area."),
-        y: z.number().optional().describe("Shortcut start Y coordinate in mm for rectangular area."),
-        width: z.number().positive().optional().describe("Shortcut width in mm for rectangular area."),
-        height: z.number().positive().optional().describe("Shortcut height in mm for rectangular area."),
-        clearance: z.number().positive().optional().describe("Clearance spacing in mm (for copper zones)."),
-        fillType: z.string().optional().describe("Fill style for copper zones: 'solid', 'grid', or 'none'."),
+          .describe(
+            "Array of boundary vertices ({ x, y } in native PCB mil, the same frame as pad, track and via readback). Minimum 3 vertices; the outline is closed automatically."
+          ),
+        x: z.number().optional().describe("Shortcut start X coordinate in mil for rectangular area."),
+        y: z.number().optional().describe("Shortcut start Y coordinate in mil for rectangular area."),
+        width: z.number().positive().optional().describe("Shortcut width in mil for rectangular area."),
+        height: z.number().positive().optional().describe("Shortcut height in mil for rectangular area."),
+        clearance: z
+          .number()
+          .positive()
+          .optional()
+          .describe(
+            "Accepted but not applied: EasyEDA Pro pours have no clearance property (pour clearance comes from the DRC rules); a warning is returned."
+          ),
+        fillType: z
+          .string()
+          .optional()
+          .describe(
+            "Fill style for copper zones: 'solid', '90grid' (alias 'grid', 'hatched'), '45grid', or 'fill' for a static copper fill. 'none' is rejected."
+          ),
         keepoutType: z.string().optional().describe("Keepout restriction type: 'all', 'track', 'via', 'copper', etc."),
         properties: z
           .record(z.string(), z.unknown())
           .optional()
-          .describe("Property modifications dictionary (for modify action)."),
+          .describe(
+            "Copper zone options (create and modify): net, layer, points, fillType, kind ('pour' or 'fill'), pourName, pourPriority, preserveSilos, lineWidth, primitiveLock, rebuild. Lengths and coordinates are native PCB mil."
+          ),
         target: DocumentTargetSchema.optional().describe("Expected active PCB target."),
         timeoutMs: DefaultTimeoutSchema.default(30_000)
       },
@@ -618,7 +633,7 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
     name: "easyeda_get_pcb_airwires",
     title: "Get PCB airwires and ratsnest connections",
     description:
-      "Inspects unrouted ratsnest airwire lines on the active PCB layout with endpoints, coordinates, lengths, and inference method/tolerances.",
+      "Inspects unrouted ratsnest airwire lines on the active PCB layout with endpoints, coordinates and lengths in mm, and inference method/tolerances.",
     method: "getPcbAirwires",
     inputSchema: {
       net: z.string().min(1).optional().describe("Optional filter by net name (e.g. 'GND', 'VCC')."),
@@ -677,7 +692,7 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
     name: "easyeda_get_pcb_net_classes",
     title: "Get PCB net classes",
     description:
-      "Lists net classes and their member net assignments, routing rules (trace width, clearance, via size) on the active PCB.",
+      "Lists net classes and their member net assignments, routing rules (trace width, clearance, via size in mm) on the active PCB.",
     method: "getPcbNetClasses",
     inputSchema: {
       name: z.string().min(1).optional().describe("Optional filter by specific net class name."),
@@ -692,7 +707,7 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
     name: "easyeda_get_pcb_differential_pairs",
     title: "Get PCB differential pairs",
     description:
-      "Lists differential pairs with positive and negative net assignments, target impedance, trace width, gap, actual routed track lengths, and skew tolerance compliance.",
+      "Lists differential pairs with positive and negative net assignments, target impedance, trace width, gap, actual routed track lengths, and skew tolerance compliance. Lengths, widths, gaps and tolerances are in mm.",
     method: "getPcbDifferentialPairs",
     inputSchema: {
       name: z.string().min(1).optional().describe("Optional filter by specific differential pair name."),
@@ -708,7 +723,7 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
     name: "easyeda_get_pcb_length_groups",
     title: "Get PCB equal length groups",
     description:
-      "Lists equal length matching groups with member net lengths, reference length, max skew, and tolerance compliance.",
+      "Lists equal length matching groups with member net lengths, reference length, max skew, and tolerance compliance. All lengths are in mm.",
     method: "getPcbLengthGroups",
     inputSchema: {
       name: z.string().min(1).optional().describe("Optional filter by specific length group name."),
@@ -750,7 +765,7 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
         properties: z
           .record(z.string(), z.unknown())
           .optional()
-          .describe("Property modifications dictionary (for modify action)."),
+          .describe("Property modifications dictionary (for modify action). Lengths and coordinates use mm."),
         target: DocumentTargetSchema.optional().describe("Expected active PCB target."),
         timeoutMs: DefaultTimeoutSchema.default(30_000)
       },

@@ -1,3 +1,4 @@
+import { mmToMil } from "../pcbUnits.js";
 import { apiError, isRecord, numeric, optionalCall, stringOrUndefined, toArray } from "../helpers.js";
 import { assertDocumentTargetMatch, extractDocumentIdentity, type DocumentIdentity } from "../identity.js";
 import { extensionMutations } from "./mutationManager.js";
@@ -116,11 +117,25 @@ export async function compareSchematicPcb(
     rawSchComponents = toArray(await optionalCall(() => eda.sch_PrimitiveComponent.getAll(undefined, true)));
   }
 
-  let rawSchNets: unknown[] = [];
+  let rawSchNets: unknown[];
   if (eda.sch_Net?.getAllNetsName) {
-    rawSchNets = toArray(await optionalCall(() => eda.sch_Net.getAllNetsName(undefined, true)));
+    const nets = await optionalCall(() => eda.sch_Net.getAllNetsName());
+    if (!Array.isArray(nets))
+      throw apiError(
+        "capability_unavailable",
+        "Schematic net enumeration failed; comparison would be incomplete. Open the schematic and retry."
+      );
+    rawSchNets = nets;
   } else if (eda.sch_Net?.getAllNetName) {
-    rawSchNets = toArray(await optionalCall(() => eda.sch_Net.getAllNetName()));
+    const nets = await optionalCall(() => eda.sch_Net.getAllNetName());
+    if (!Array.isArray(nets))
+      throw apiError("capability_unavailable", "Schematic net enumeration failed; comparison would be incomplete.");
+    rawSchNets = nets;
+  } else {
+    throw apiError(
+      "capability_unavailable",
+      "Schematic net enumeration is unavailable in this SDK; PCB-only nets cannot be determined reliably."
+    );
   }
 
   // 3. Fetch PCB Data
@@ -159,8 +174,8 @@ export async function compareSchematicPcb(
 
     let pinCount: number | undefined;
     if (eda.sch_PrimitiveComponent?.getAllPinsByPrimitiveId && primitiveId) {
-      const pins = toArray(await optionalCall(() => eda.sch_PrimitiveComponent.getAllPinsByPrimitiveId(primitiveId)));
-      pinCount = pins.length;
+      const pins = await optionalCall(() => eda.sch_PrimitiveComponent.getAllPinsByPrimitiveId(primitiveId));
+      if (Array.isArray(pins)) pinCount = pins.length;
     } else if (Array.isArray(item.pins)) {
       pinCount = item.pins.length;
     }
@@ -573,8 +588,8 @@ export async function executeSchematicPcbSyncMutation(
       createdResult = await eda.pcb_Document.create({
         name: op.boardName,
         layerCount: op.layerCount,
-        width: op.width,
-        height: op.height
+        width: mmToMil(op.width),
+        height: mmToMil(op.height)
       });
     } else if (eda.sch_Document?.createPcb) {
       createdResult = await eda.sch_Document.createPcb(op.boardName);

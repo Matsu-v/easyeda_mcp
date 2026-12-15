@@ -567,9 +567,15 @@ export async function executePcbCopperKeepoutMutation(
         limit: 10
       });
 
-      const matchedKeepout = createdId ? keepouts.find((k) => k.primitiveId === createdId) : keepouts[0];
+      // Without a returned id there is no proof of creation: an existing keepout is not evidence.
+      const matchedKeepout = createdId ? keepouts.find((k) => k.primitiveId === createdId) : undefined;
       if (!matchedKeepout) {
-        throw apiError("readback_failed", "Created keepout could not be verified on readback.");
+        throw apiError(
+          "readback_failed",
+          createdId
+            ? `Created keepout '${createdId}' could not be verified on readback.`
+            : "Keepout create returned no primitive id, so the new keepout could not be verified on readback."
+        );
       }
 
       return {
@@ -1097,9 +1103,15 @@ async function executeCopperZoneMutation(
       primitiveId: createdId,
       limit: 10
     });
-    const matchedZone = createdId ? zones.find((z) => z.primitiveId === createdId) : zones[0];
+    // Without a returned id there is no proof of creation: an existing zone is not evidence.
+    const matchedZone = createdId ? zones.find((z) => z.primitiveId === createdId) : undefined;
     if (!matchedZone) {
-      throw apiError("readback_failed", "Created copper zone could not be verified on readback.");
+      throw apiError(
+        "readback_failed",
+        createdId
+          ? `Created copper zone '${createdId}' could not be verified on readback.`
+          : "Copper zone create returned no primitive id, so the new zone could not be verified on readback."
+      );
     }
     return {
       executed: true,

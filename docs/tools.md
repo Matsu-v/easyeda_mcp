@@ -2,6 +2,24 @@
 
 EasyEDA Pro MCP exposes **76 tools** across 9 categories. All inspection, tracing, navigation, and export tools are read-only (`readOnlyHint: true`).
 
+## PCB measurement units
+
+PCB primitive APIs store canvas coordinates and lengths in mil independently of the editor display unit ([EasyEDA API guide](https://prodocs.easyeda.com/en/api/guide/)). MCP tools convert at the API boundary:
+
+| Tool family | Public measurements |
+| --- | --- |
+| Component moves, pads, tracks, vias, copper zones and keepouts | Native mil (copper zone outlines use the same frame as tracks, no Y flip) |
+| Board outline | mm; area in mm² |
+| Routing-status lengths, airwires, placement and net reports | mm; area in mm²; tolerances in mm |
+| Net classes, differential pairs and length groups | mm; impedance in ohms |
+| 3D inspection | Canvas X/Y and footprint extents converted to mm; mechanical model heights, stack thickness and explicit `*Mm` fields remain mm |
+| External import | Preview geometry in mm; converted to mil for primitive creation |
+| Pick-and-place and DXF export | Requested unit passed to the native exporter |
+| Raw payloads and native DRC rule dictionaries | Native API values; no blanket conversion |
+
+JSON imports accept a top-level `unit` (or `units`) of `mm`, `mil`, `inch` or `um`, defaulting to `mm`. SES imports use the file resolution. DXF imports honor `$INSUNITS`; absent or unitless headers retain the mm default. Unsupported declared units are rejected. Raw EasyEDA source files are not the simplified router/layout JSON format.
+
+
 ## Tool Catalog
 
 - **[Status & Context](#status-context)** (4 tools)
@@ -397,6 +415,10 @@ Searches the official EasyEDA component catalog and JLCPCB/LCSC device database 
 
 ### `easyeda_run_schematic_erc`
 
+Returns individual `violations`, separate `errors` and `warningViolations` arrays, and matching `errorsCount` / `warningsCount` totals. Native groups are expanded into their leaf violations. Each entry includes `message` / `description`, `rule`, `severity`, and available primitive IDs, designators, pin names, sheet IDs and net. `nativeSeverity` preserves `fatalError`, `error` or `warn` from the SDK.
+
+If the SDK supplies no description, known rules receive an explanation marked `descriptionSource: "rule_explanation"`; native text is marked `"native"`. `detailsAvailable` and `countsKnown` distinguish detailed results from boolean-only SDK responses. A boolean failure can mean errors or warnings, so it does not produce a fabricated error entry. The top-level `warnings` array contains report diagnostics; electrical warnings are in `warningViolations`.
+
 **Scope:** Schematic RPC (`readOnlyHint: true`, `idempotentHint: false`, default timeout: `60000` ms)
 
 Executes the native EasyEDA Pro Electrical Rules Check (ERC) on the active schematic document via `eda.sch_Drc.check`. Reports exact rule violations, severity (`error` | `warning`), affected primitive IDs, and page numbers. When native ERC is unavailable in the connected EasyEDA version, reports capability as unavailable rather than masquerading geometric heuristics as native ERC.
@@ -586,7 +608,7 @@ Analyzes the physical routing progress of the active PCB, calculating the comple
 
 **Scope:** PCB RPC (`readOnlyHint: true`, default timeout: `30000` ms)
 
-Lists normalized components placed on the active PCB layout with designator, footprint, placement layer, coordinates (`x`, `y` in mm), rotation angle, lock state, and side (`top` / `bottom`). Supports optional inclusion of pad summaries and custom properties.
+Lists normalized components placed on the active PCB layout with designator, footprint, placement layer, coordinates (`x`, `y` in mil), rotation angle, lock state, and side (`top` / `bottom`). Supports optional inclusion of pad summaries and custom properties.
 
 **Parameters:**
 - **`query`** (`string`, _optional_): Filter by designator, footprint, value, or primitive ID.
@@ -732,7 +754,7 @@ Returns `mutationId`, exact confirmation token `CONFIRM pcb:autolayout <mutation
 
 **Scope:** PCB RPC (`readOnlyHint: true`, default timeout: `30000` ms)
 
-Lists and inspects copper tracks and traces on the active PCB layout with net, layer, geometry coordinates (`startX`, `startY`, `endX`, `endY` in mm), line width, lock state, and calculated Euclidean length.
+Lists and inspects copper tracks and traces on the active PCB layout with net, layer, geometry coordinates (`startX`, `startY`, `endX`, `endY` in mil), line width, lock state, and calculated Euclidean length.
 
 **Parameters:**
 - **`net`** (`string`, _optional_): Filter tracks by connected electrical net name (e.g. `"GND"`, `"VCC"`).
@@ -749,7 +771,7 @@ Lists and inspects copper tracks and traces on the active PCB layout with net, l
 
 **Scope:** PCB RPC (`readOnlyHint: true`, default timeout: `30000` ms)
 
-Lists and inspects vias on the active PCB layout with net, center coordinates (`x`, `y` in mm), outer diameter, drill hole diameter, start/end layer connection, and lock state.
+Lists and inspects vias on the active PCB layout with net, center coordinates (`x`, `y` in mil), outer diameter, drill hole diameter, start/end layer connection, and lock state.
 
 **Parameters:**
 - **`net`** (`string`, _optional_): Filter vias by connected electrical net name (e.g. `"GND"`, `"VCC"`).
@@ -769,6 +791,8 @@ Stages creating, modifying, or destructively deleting copper tracks and vias on 
 
 Returns `mutationId`, exact confirmation token `CONFIRM pcb:<track|via>:<create|modify|delete> <mutationId>`, and structured `preview`. Previews expire after 5 minutes and require execution via `easyeda_confirmed_action` with `action="mutation"`.
 
+Coordinates, widths, lengths and diameters for the track/via tools use native PCB **mil** (1 mil = 0.0254 mm), as do component-move coordinates and deltas. The editor display setting (mm/mil/in) is separate from the SDK data unit. See [SYS_Unit](https://prodocs.easyeda.com/en/api/reference/pro-api.sys_unit.html) and [getFrontendDataUnit](https://prodocs.easyeda.com/en/api/reference/pro-api.sys_unit.getfrontenddataunit.html).
+
 **Parameters:**
 - **`entity`** (`"track" | "via"`, **required**): Entity type to mutate.
 - **`action`** (`"create" | "modify" | "delete"`, **required**): Operation to stage.
@@ -776,15 +800,15 @@ Returns `mutationId`, exact confirmation token `CONFIRM pcb:<track|via>:<create|
 - **`viaId`** (`string`, _optional_): Primitive ID of via to modify or delete.
 - **`net`** (`string`, _optional_): Net name for created track or via (e.g. `"GND"`, `"VCC"`).
 - **`layer`** (`string | number`, _optional_, default: `1`): Placement layer for created track.
-- **`startX`** (`number`, _optional_): Start X coordinate in mm (for track creation).
-- **`startY`** (`number`, _optional_): Start Y coordinate in mm (for track creation).
-- **`endX`** (`number`, _optional_): End X coordinate in mm (for track creation).
-- **`endY`** (`number`, _optional_): End Y coordinate in mm (for track creation).
-- **`lineWidth`** (`number`, _optional_, default: `0.254`): Track line width in mm.
-- **`x`** (`number`, _optional_): Center X coordinate in mm (for via creation).
-- **`y`** (`number`, _optional_): Center Y coordinate in mm (for via creation).
-- **`diameter`** (`number`, _optional_, default: `0.6`): Outer diameter in mm (for via creation).
-- **`holeDiameter`** (`number`, _optional_, default: `0.3`): Drill hole diameter in mm (for via creation).
+- **`startX`** (`number`, _optional_): Start X coordinate in mil (for track creation).
+- **`startY`** (`number`, _optional_): Start Y coordinate in mil (for track creation).
+- **`endX`** (`number`, _optional_): End X coordinate in mil (for track creation).
+- **`endY`** (`number`, _optional_): End Y coordinate in mil (for track creation).
+- **`lineWidth`** (`number`, _optional_, default: `10`): Track line width in mil.
+- **`x`** (`number`, _optional_): Center X coordinate in mil (for via creation).
+- **`y`** (`number`, _optional_): Center Y coordinate in mil (for via creation).
+- **`diameter`** (`number`, _optional_, default: `24`): Outer diameter in mil (for via creation).
+- **`holeDiameter`** (`number`, _optional_, default: `12`): Drill hole diameter in mil (for via creation).
 - **`properties`** (`object`, _optional_): Dictionary of properties to modify on existing track or via.
 - **`target`** (`object`, _optional_): Expected document target specification to assert against active canvas.
 - **`timeoutMs`** (`number`, _optional_, default: `30000`): RPC timeout in ms.
@@ -841,6 +865,8 @@ Lists and inspects keepout areas on the active PCB layout with layer, restrictio
 
 **Scope:** PCB Mutation RPC (`readOnlyHint: false`, `destructiveHint: true`, default timeout: `30000` ms)
 
+Use `{"entity":"copperZone","action":"rebuild"}` to refill every pour after confirmation (`rebuildAllCopperRegions()`, which also refills inner plane copper). Add `zoneId` to refill one pour, or `layer` (an id, a name such as `"Inner1"` or the board's `"GND"`, a comma-separated list, or `"planes"`) to refill whole layers through `rebuildCopperRegionsByLayer()`. A plane zone id is refilled through its layer. The fallback [rebuildCopperRegions](https://prodocs.easyeda.com/en/api/reference/pro-api.pcb_primitivepour.rebuildcopperregions.html) skips plane copper; the readback then warns.
+
 Stages creating, modifying, deleting, or recalculating/rebuilding copper zones and keepouts on the active PCB layout with safety preview, before-state snapshot, and exact confirmation phrase. Does not modify the PCB until confirmed.
 
 Supports:
@@ -859,10 +885,10 @@ Returns `mutationId`, exact confirmation token `CONFIRM pcb:<action> <mutationId
 - **`net`** (`string`, _optional_): Net name for copper zone creation (e.g. `"GND"`, `"VCC"`).
 - **`layer`** (`string | number`, _optional_, default: `1`): Placement layer (e.g. `1`, `"TopLayer"`, or `"AllLayers"` for keepouts). For `rebuild`: a layer id or name (`"Inner1"`, or the board's own name such as `"GND"`), a comma-separated list (`"GND, GND2"`), or `"planes"` for every inner plane layer.
 - **`points`** (`array`, _optional_): Array of boundary vertex coordinates (`[{ x, y }]`). Minimum 3 vertices with a non-zero area. Copper zones use native PCB units (mil) in the same frame as tracks, pads and vias; the bridge sends the outline without a Y flip and closes it on its first vertex (EasyEDA refuses an open outline).
-- **`x`** (`number`, _optional_): Shortcut start X coordinate in mm for rectangular area.
-- **`y`** (`number`, _optional_): Shortcut start Y coordinate in mm for rectangular area.
-- **`width`** (`number`, _optional_): Shortcut width in mm for rectangular area.
-- **`height`** (`number`, _optional_): Shortcut height in mm for rectangular area.
+- **`x`** (`number`, _optional_): Shortcut start X coordinate in mil for rectangular area.
+- **`y`** (`number`, _optional_): Shortcut start Y coordinate in mil for rectangular area.
+- **`width`** (`number`, _optional_): Shortcut width in mil for rectangular area.
+- **`height`** (`number`, _optional_): Shortcut height in mil for rectangular area.
 - **`clearance`** (`number`, _optional_): Accepted for compatibility but not applied to copper zones: the EasyEDA Pro API has no per-pour clearance, it comes from the DRC rule set. The preview and readback carry a warning.
 - **`fillType`** (`string`, _optional_, default: `"solid"`): Copper zone fill: `"solid"`, `"90grid"` (aliases `"grid"`, `"hatched"`), `"45grid"`, or `"fill"` for a static copper fill (`pcb_PrimitiveFill`) instead of a pour. A static fill is always solid through the API and keeps no clearance to other nets.
 - **`keepoutType`** (`string`, _optional_, default: `"all"`): Keepout restriction type (`"all"`, `"track"`, `"via"`, `"copper"`).

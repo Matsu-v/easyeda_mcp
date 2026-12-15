@@ -25,6 +25,8 @@ import type { EasyEdaApi } from "../types.js";
 export const DEFAULT_TRACK_WIDTH_MIL = 10; // 0.254 mm
 export const DEFAULT_VIA_DIAMETER_MIL = 24; // about 0.6 mm
 export const DEFAULT_VIA_HOLE_MIL = 12; // about 0.3 mm
+/** A via read back without a returned id must sit this close (mil) to the requested centre. */
+const VIA_POSITION_TOLERANCE_MIL = 1;
 export const TRACK_VIA_UNIT_NOTE =
   "Coordinates and sizes are native PCB units (mil), Y up, passed through unchanged (1 mm = 39.37 mil).";
 
@@ -899,15 +901,26 @@ export async function executePcbTrackViaMutation(
           (typeof res === "string" ? res : undefined)
       );
 
-      // Readback verification
+      // Readback verification. Without a returned id, only a same-net via at the requested position counts:
+      // any other existing via is not evidence that this create worked.
       const { vias } = await fetchPcbVias(
         eda,
-        createdId ? { primitiveId: createdId, limit: 1 } : { net: op.net, limit: 10 }
+        createdId ? { primitiveId: createdId, limit: 1 } : { net: op.net, limit: 500 }
       );
 
-      const matchedVia = createdId ? vias.find((v) => v.primitiveId === createdId) : vias[0];
+      const matchedVia = createdId
+        ? vias.find((v) => v.primitiveId === createdId)
+        : vias.find(
+            (v) =>
+              Math.abs(v.x - op.x) <= VIA_POSITION_TOLERANCE_MIL && Math.abs(v.y - op.y) <= VIA_POSITION_TOLERANCE_MIL
+          );
       if (!matchedVia) {
-        throw apiError("readback_failed", "Created PCB via could not be verified on readback.");
+        throw apiError(
+          "readback_failed",
+          createdId
+            ? `Created PCB via '${createdId}' could not be verified on readback.`
+            : `pcb_PrimitiveVia.create returned no primitive id and no ${op.net || "unnamed-net"} via is at (${op.x}, ${op.y}); the via could not be verified on readback.`
+        );
       }
 
       return {
