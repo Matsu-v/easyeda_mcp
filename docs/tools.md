@@ -1111,10 +1111,10 @@ Focuses and highlights a component in the active EasyEDA Pro schematic or PCB vi
 
 **Scope:** Editor RPC (`readOnlyHint: true`, default timeout: `10000` ms)
 
-Pans or zooms the active EasyEDA Pro editor to a point (`x`, `y`) or bounding box (`left`, `top`, `right`, `bottom`).
+Centers the active EasyEDA Pro editor on a point (`x`, `y`), or zooms it so a rectangle (`left`, `top`, `right`, `bottom`) fills the view. On a PCB the region is fitted through the camera (`dmt_EditorControl.zoomTo`) with a 10 % margin; the result reports `zoomed` and a `zoom` block (`method`, `scaleRatio`, `pixelsPerMil`, `viewport` in mil). `zoomed: false` means the host could only pan.
 
 **Parameters:**
-- **`x`**, **`y`**, **`left`**, **`top`**, **`right`**, **`bottom`** (`number`, _optional_): Target coordinates in editor units.
+- **`x`**, **`y`**, **`left`**, **`top`**, **`right`**, **`bottom`** (`number`, _optional_): Target coordinates in native editor units: mil on a PCB, in the same frame as tracks and pads. Region edges may be given in any order.
 - **`timeoutMs`** (`number`, _optional_, default: `10000`): RPC timeout in ms.
 
 ---
