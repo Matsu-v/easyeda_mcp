@@ -128,6 +128,67 @@ describe("EasyEdaBridge", () => {
       }
     });
 
+    it("targets the current extension instance and reports it to relaying instances", async () => {
+      const owner = await startBridge();
+      const extension = await connectClient(owner.endpoint);
+      const calls: Array<Record<string, unknown>> = [];
+      extension.on("message", (data) => {
+        const message = JSON.parse(data.toString());
+        calls.push(message);
+        // A stale instance (no id) answers first; the current one answers next.
+        extension.send(JSON.stringify({ kind: "result", requestId: message.requestId, result: "stale" }));
+        extension.send(
+          JSON.stringify({
+            kind: "result",
+            requestId: message.requestId,
+            result: "fresh",
+            instanceId: "inst-new",
+            extensionVersion: "0.5.8"
+          })
+        );
+      });
+      extension.send(JSON.stringify({ ...helloMessage(), version: "0.5.8", instanceId: "inst-new" }));
+      const relay = await startBridgeOn(portOf(owner));
+      await waitFor(() => relay.getStatus().instanceId === "inst-new");
+
+      await expect(relay.call("runDrc", {})).resolves.toBe("fresh");
+      expect(calls[0]?.targetInstanceId).toBe("inst-new");
+      expect(relay.getStatus().lastResponder).toMatchObject({
+        method: "runDrc",
+        instanceId: "inst-new",
+        extensionVersion: "0.5.8"
+      });
+
+      // A heartbeat from the stale instance changes neither the owner's nor the relay's view.
+      extension.send(
+        JSON.stringify({ kind: "status", status: { extensionVersion: "0.5.2", protocolVersion: "0.1.0" } })
+      );
+      await wait(30);
+      expect(owner.getStatus().extensionVersion).toBe("0.5.8");
+      expect(relay.getStatus().extensionVersion).toBe("0.5.8");
+      extension.close();
+    });
+
+    it("explains through the relay when only a stale instance answered", async () => {
+      const owner = await startBridge();
+      const extension = await connectClient(owner.endpoint);
+      extension.on("message", (data) => {
+        const message = JSON.parse(data.toString());
+        extension.send(
+          JSON.stringify({ kind: "result", requestId: message.requestId, result: "stale", extensionVersion: "0.5.2" })
+        );
+      });
+      extension.send(JSON.stringify({ ...helloMessage(), version: "0.5.8", instanceId: "inst-new" }));
+      const relay = await startBridgeOn(portOf(owner));
+      await waitFor(() => relay.getStatus().connectionState === "connected");
+
+      const error = await relay.call("runDrc", {}, 150).catch((err: unknown) => err);
+
+      expect(error).toBeInstanceOf(BridgeUnavailableError);
+      expect((error as Error).message).toContain("stale EasyEDA Pro extension instance (version 0.5.2)");
+      extension.close();
+    });
+
     it("identifies itself on the info endpoint", async () => {
       const owner = await startBridge();
       const body = await new Promise<string>((resolve, reject) => {

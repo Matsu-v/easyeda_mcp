@@ -25,7 +25,12 @@ type PendingCall = {
   timer: NodeJS.Timeout;
   /** Answers from extension instances other than the current one; they are ignored. */
   staleAnswers: Array<{ instanceId?: string; extensionVersion?: string }>;
+  /** Called with the extension instance that answered, before the call settles. */
+  onAnswer?: (source: AnswerSource) => void;
 };
+
+/** The extension instance behind an answer; relayed to peers so their `lastResponder` stays accurate. */
+type AnswerSource = { instanceId?: string; extensionVersion?: string };
 
 export type EasyEdaBridgeOptions = {
   host?: string;
@@ -146,8 +151,17 @@ export class EasyEdaBridge implements EditorClient {
   }
 
   async call(method: string, params?: unknown, timeoutMs = 10_000): Promise<unknown> {
+    return this.dispatch(method, params, timeoutMs);
+  }
+
+  private async dispatch(
+    method: string,
+    params: unknown,
+    timeoutMs: number,
+    onAnswer?: (source: AnswerSource) => void
+  ): Promise<unknown> {
     if (this.relay?.readyState === WebSocket.OPEN) {
-      return this.send(this.relay, method, params, timeoutMs, timeoutMs + RELAY_TIMEOUT_MARGIN_MS);
+      return this.send(this.relay, method, params, timeoutMs, timeoutMs + RELAY_TIMEOUT_MARGIN_MS, onAnswer);
     }
 
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
@@ -162,7 +176,7 @@ export class EasyEdaBridge implements EditorClient {
       );
     }
 
-    return this.send(this.socket, method, params, timeoutMs, timeoutMs);
+    return this.send(this.socket, method, params, timeoutMs, timeoutMs, onAnswer);
   }
 
   // ---------------------------------------------------------------------------
@@ -375,9 +389,14 @@ export class EasyEdaBridge implements EditorClient {
         return;
       }
       const { requestId, method } = message;
-      this.call(method, message.params, message.timeoutMs).then(
-        (result) => this.sendTo(peer, { kind: "result", requestId, result }),
-        (error: unknown) => this.sendTo(peer, { kind: "error", requestId, error: serializeError(error) })
+      // Pass on which extension instance answered, so the peer's live_status shows the real responder.
+      let source: AnswerSource = {};
+      this.dispatch(method, message.params, message.timeoutMs ?? 10_000, (answeredBy) => {
+        source = answeredBy;
+      }).then(
+        (result) => this.sendTo(peer, { kind: "result", requestId, result, ...definedFields(source) }),
+        (error: unknown) =>
+          this.sendTo(peer, { kind: "error", requestId, error: serializeError(error), ...definedFields(source) })
       );
     });
     peer.on("error", () => undefined);
@@ -412,7 +431,8 @@ export class EasyEdaBridge implements EditorClient {
     method: string,
     params: unknown,
     timeoutMs: number,
-    waitMs: number
+    waitMs: number,
+    onAnswer?: (source: AnswerSource) => void
   ): Promise<unknown> {
     const requestId = randomUUID();
     const message: BridgeCallMessage = {
@@ -444,7 +464,8 @@ export class EasyEdaBridge implements EditorClient {
         resolve,
         reject,
         timer,
-        staleAnswers: []
+        staleAnswers: [],
+        onAnswer
       });
     });
 
@@ -494,8 +515,11 @@ export class EasyEdaBridge implements EditorClient {
 
   private handleMessage(message: ClientToServerMessage, fromRelay: boolean): void {
     if (fromRelay && message.kind === "status") {
-      // The owner already evaluated compatibility; mirror its view as-is.
-      this.status = { ...(message.status as EditorStatus) };
+      // The owner already evaluated compatibility and stale instances; mirror its view as-is.
+      this.status = {
+        ...(message.status as EditorStatus),
+        lastResponder: message.status.lastResponder ?? this.status.lastResponder
+      };
       return;
     }
 
@@ -594,6 +618,7 @@ export class EasyEdaBridge implements EditorClient {
   }
 
   private recordResponder(pending: PendingCall, message: { instanceId?: string; extensionVersion?: string }): void {
+    pending.onAnswer?.({ instanceId: message.instanceId, extensionVersion: message.extensionVersion });
     this.status = {
       ...this.status,
       lastResponder: {
@@ -612,6 +637,13 @@ export class EasyEdaBridge implements EditorClient {
       this.pending.delete(requestId);
     }
   }
+}
+
+function definedFields(source: AnswerSource): AnswerSource {
+  return {
+    ...(source.instanceId !== undefined ? { instanceId: source.instanceId } : {}),
+    ...(source.extensionVersion !== undefined ? { extensionVersion: source.extensionVersion } : {})
+  };
 }
 
 function serializeError(error: unknown): SerializedBridgeError {
