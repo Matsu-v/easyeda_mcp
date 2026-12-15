@@ -748,6 +748,105 @@ describe("pcbCopperKeepoutMutations", () => {
       ).rejects.toThrow(/static copper fill/);
     });
 
+    describe("plane zones (inner plane layers)", () => {
+      function createPlaneApi() {
+        const api: any = createNativeApi();
+        api.pcb_Layer = {
+          getAllLayers: vi.fn(async () => [
+            { id: 1, name: "TopLayer", type: "SIGNAL", layerStatus: 1 },
+            { id: 2, name: "BottomLayer", type: "SIGNAL", layerStatus: 1 },
+            { id: 15, name: "GND", type: "PLANE", layerStatus: 1 },
+            { id: 16, name: "Inner2", type: "SIGNAL", layerStatus: 1 },
+            { id: 18, name: "GND2", type: "PLANE", layerStatus: 1 },
+            { id: 20, name: "Inner6", type: "PLANE", layerStatus: 0 }
+          ])
+        };
+        // Plane copper is poured without a pour frame.
+        api.state.poured.push(makePoured("plane-poured-gnd2", undefined as any, 18));
+        api.pcb_PrimitivePour.rebuildCopperRegionsByLayer.mockImplementation(async (layer: number | number[]) =>
+          (Array.isArray(layer) ? layer : [layer]).map((id) => makePoured(`plane-${id}`, undefined as any, id))
+        );
+        return api;
+      }
+
+      it("explains how to refill a plane zone id the API does not list", async () => {
+        const api = createPlaneApi();
+        const attempt = preparePcbCopperKeepoutMutation(() => api, {
+          entity: "copperZone",
+          action: "rebuild",
+          zoneId: "4b1039a0dc43d633"
+        });
+        await expect(attempt).rejects.toMatchObject({ code: "not_found" });
+        await expect(attempt).rejects.toThrow(/layer: 15 \(GND\) or 18 \(GND2\), or layer: "planes"/);
+      });
+
+      it("refills the layer of a plane zone passed with its layer", async () => {
+        const api = createPlaneApi();
+        const { res, operation } = await prepareAndGetOperation(api, {
+          entity: "copperZone",
+          action: "rebuild",
+          zoneId: "4b1039a0dc43d633",
+          layer: 15
+        });
+        expect(operation).toMatchObject({ layer: 15, planeZoneId: "4b1039a0dc43d633" });
+        expect(operation.zoneId).toBeUndefined();
+        expect((res.preview as any).impact).toContain('Inner1 "GND" (layer 15), including plane zone 4b1039a0dc43d633');
+        const done = await executePcbCopperKeepoutMutation(() => api, operation);
+        expect(api.pcb_PrimitivePour.rebuildCopperRegionsByLayer).toHaveBeenCalledWith(15);
+        expect(done.readback).toMatchObject({
+          planeZoneId: "4b1039a0dc43d633",
+          includesPlanes: true,
+          planePouredCount: 1
+        });
+        expect(done.readback.warnings).toBeUndefined();
+      });
+
+      it("finds a plane zone's layer from its poured copper", async () => {
+        const api = createPlaneApi();
+        const { operation } = await prepareAndGetOperation(api, {
+          entity: "copperZone",
+          action: "rebuild",
+          zoneId: "plane-poured-gnd2"
+        });
+        expect(operation).toMatchObject({ layer: 18, planeZoneId: "plane-poured-gnd2" });
+      });
+
+      it("refills all plane layers, or plane layers by board name", async () => {
+        const api = createPlaneApi();
+        const planes = await prepareAndGetOperation(api, { entity: "copperZone", action: "rebuild", layer: "planes" });
+        expect(planes.operation.layer).toEqual([15, 18]);
+        await executePcbCopperKeepoutMutation(() => api, planes.operation);
+        expect(api.pcb_PrimitivePour.rebuildCopperRegionsByLayer).toHaveBeenCalledWith([15, 18]);
+
+        const named = await prepareAndGetOperation(api, {
+          entity: "copperZone",
+          action: "rebuild",
+          layer: "GND2, Inner1"
+        });
+        expect(named.operation.layer).toEqual([18, 15]);
+        await expect(
+          preparePcbCopperKeepoutMutation(() => api, { entity: "copperZone", action: "rebuild", layer: "PWR" })
+        ).rejects.toThrow(/board copper layers: TopLayer \(layer 1\).*Inner1 "GND" \(layer 15\)/);
+      });
+
+      it("warns when the only rebuild API skips plane copper", async () => {
+        const api = createPlaneApi();
+        delete api.pcb_PrimitivePour.rebuildCopperRegionsByLayer;
+        delete api.pcb_PrimitivePour.rebuildAllCopperRegions;
+        const { operation } = await prepareAndGetOperation(api, {
+          entity: "copperZone",
+          action: "rebuild",
+          layer: "planes"
+        });
+        const done = await executePcbCopperKeepoutMutation(() => api, operation);
+        expect(done.readback).toMatchObject({
+          method: "pcb_PrimitivePour.rebuildCopperRegions",
+          includesPlanes: false
+        });
+        expect((done.readback.warnings as string[])[0]).toContain("does not refill plane copper");
+      });
+    });
+
     it("fails at prepare when no copper pour API exists, without touching pcb_PrimitiveRegion", async () => {
       const api = {
         dmt_SelectControl: { getCurrentDocumentInfo: vi.fn(async () => pcbDocInfo) },

@@ -408,6 +408,92 @@ describe("pcbDrcNormalizer", () => {
       expect(v.evidence).toMatchObject({ actual: 2, expected: 6.93 });
     });
 
+    // Live "Plane Zone to Via" leaf (bridge 0.5.3, U25 layout session); fields as reported by the peer session.
+    const planeZoneToVia = {
+      visible: true,
+      errorType: "Clearance Error",
+      errorObjType: "Plane Zone to Via",
+      ruleName: "copperThickness1oz",
+      obj1: { typeName: "Plane Zone", suffix: "(CGND): e-1" },
+      obj2: { typeName: "Via", suffix: "(OUT_BB): e1907" },
+      layer: "GND",
+      explanation: {
+        str: "{obj1} to {obj2} distance is {minDistance}, should be {shouldBe}",
+        param: { obj1: "Object 1", obj2: "Object 2", minDistance: "0mm", shouldBe: ">= 0.254mm" },
+        errData: {
+          globalIndex: "err9",
+          position: { x: 2010.5, y: -390.25 },
+          name: "copperThickness1oz",
+          obj1: "4b1039a0dc43d633",
+          obj1Type: "Plane Zone",
+          obj2: "e1907",
+          obj2Type: "Via",
+          layerIds: [15],
+          minDistance: 0
+        }
+      },
+      globalIndex: "err9",
+      pos: { x: 2010.5, y: -390.25 }
+    };
+
+    it("reads a live clearance leaf: placeholders from param, measured minDistance vs shouldBe", () => {
+      const v = normalizeDrcViolation(planeZoneToVia, 0, { group: ["Clearance Error (2)"] });
+      expect(v.message).toBe(
+        "Clearance Error, copperThickness1oz, Plane Zone (CGND): e-1 to Via (OUT_BB): e1907 distance is 0mm, should be >= 0.254mm"
+      );
+      expect(v.rule).toBe("Plane Zone to Via");
+      expect(v.category).toBe("Clearance");
+      expect(v.ruleName).toBe("copperThickness1oz");
+      expect(v.layer).toBe("GND");
+      expect(v.layerIds).toEqual([15]);
+      expect(v.objects).toEqual([
+        { kind: "Plane Zone", net: "CGND", id: "e-1", primitiveId: "4b1039a0dc43d633" },
+        { kind: "Via", net: "OUT_BB", id: "e1907", primitiveId: "e1907" }
+      ]);
+      expect(v.primitiveIds).toEqual(["4b1039a0dc43d633", "e1907"]);
+      expect(v.nets).toEqual(["CGND", "OUT_BB"]);
+      expect(v.evidence).toMatchObject({ actual: 0, expected: 0.254, unit: "mm", difference: -0.254 });
+      expect(v.coordinates).toEqual({ x: 20105, y: -3902.5 });
+    });
+
+    it("names multi-layer clearance leaves from board layer names, and kinds with parentheses", () => {
+      const holeToPlane = {
+        ...planeZoneToVia,
+        errorObjType: "Hole to Plane Zone",
+        layer: undefined,
+        obj1: { typeName: "Hole", suffix: "(OUT_BB): e1907" },
+        obj2: { typeName: "Plane Zone", suffix: "(CGND): e-1" },
+        explanation: {
+          ...planeZoneToVia.explanation,
+          errData: {
+            ...planeZoneToVia.explanation.errData,
+            obj1: "e1907",
+            obj2: "4b1039a0dc43d633",
+            layerIds: [15, 12]
+          }
+        }
+      };
+      const hole = normalizeDrcViolation(holeToPlane, 0, { layerNames: new Map([[15, "GND"]]) });
+      expect(hole.rule).toBe("Hole to Plane Zone");
+      expect(hole.layer).toBe("GND, Multi");
+
+      const region = normalizeDrcViolation(
+        {
+          ...planeZoneToVia,
+          errorObjType: "Copper Region(Filled) to SMD Pad",
+          obj1: { typeName: "Copper Region(Filled)", suffix: "(GND): e5" },
+          obj2: { typeName: "SMD Pad", suffix: "(SW): U25_3" }
+        },
+        0
+      );
+      expect(region.rule).toBe("Copper Region(Filled) to SMD Pad");
+      expect(region.objects?.slice(0, 2)).toEqual([
+        { kind: "Copper Region(Filled)", net: "GND", id: "e5", primitiveId: "4b1039a0dc43d633" },
+        { kind: "SMD Pad", net: "SW", id: "U25_3", primitiveId: "e1907" }
+      ]);
+      expect(region.message).toContain("Copper Region(Filled) (GND): e5 to SMD Pad (SW): U25_3 distance is 0mm");
+    });
+
     it("names layers from EPCB_LayerId when board names are unknown", () => {
       const v = normalizeDrcViolation(
         { errorType: "Hole to Track", layerIds: [1, 16], obj1: "e1", obj1Type: "Track", explanation: "" },

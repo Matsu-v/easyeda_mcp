@@ -264,7 +264,7 @@ export function extractViolationEvidence(rec: Record<string, unknown>, message: 
     // EasyEDA DRC panel text: "distance 0mm, should be >= 0.176mm"
     const actualMatch =
       message.match(/actual[:\s=]+([0-9.]+)\s*(mm|mil)?/i) ??
-      message.match(/\bdistance[:\s=]+(-?[0-9.]+)\s*(mm|mil)?/i);
+      message.match(/\bdistance(?:\s+is)?[:\s=]+(-?[0-9.]+)\s*(mm|mil)?/i);
     const expectedMatch =
       message.match(/(?:required|expected|min|limit)[:\s=]+([0-9.]+)\s*(mm|mil)?/i) ??
       message.match(/should be\s*(?:>=|<=|>|<|=|≥|≤)?\s*(-?[0-9.]+)\s*(mm|mil)?/i);
@@ -346,7 +346,12 @@ function buildDrcViolation(
   const errorType = pickString(rec, ["errorType"]) ?? header[0];
   const ruleName = pickString(rec, ["ruleName"]) ?? pickString(errData, ["ruleName", "name"]) ?? header[2];
   // Verbose leaves: errorType is the family ("Connection Error"), errData.errorType the check ("No Connection").
-  const checkItem = pickString(errData, ["errorType"]);
+  // Clearance leaves name the object pair in errorObjType ("Plane Zone to Via"); a single type ("SMD Pad") is no check.
+  const objectPair = pickString(rec, ["errorObjType"]) ?? pickString(errData, ["errorObjType"]);
+  const errDataCheck = pickString(errData, ["errorType"]);
+  const checkItem =
+    (errDataCheck && errDataCheck !== errorType ? errDataCheck : undefined) ??
+    (objectPair && /\sto\s/i.test(objectPair) ? objectPair : undefined);
   const explicitRule = pickString(rec, ["rule", "ruleCode", "code", "type", "ruleType", "name"]);
 
   let rule: string;
@@ -376,8 +381,11 @@ function buildDrcViolation(
   const primitiveIds = new Set(extractViolationPrimitiveIds(rec, message));
   for (const object of objects) {
     if (object.net) nets.add(object.net);
-    // `SMD Pad (CGND): TP2_1` names a pad as designator_pin, which is not a primitive id.
-    if (object.id && !(/pad/i.test(object.kind) && object.id.includes("_"))) primitiveIds.add(object.id);
+    // `SMD Pad (CGND): TP2_1` names a pad as designator_pin and `Plane Zone (CGND): e-1` a zone without a
+    // primitive; neither display id is a primitive id.
+    if (object.id && !(/pad/i.test(object.kind) && object.id.includes("_")) && !/^e-\d+$/i.test(object.id)) {
+      primitiveIds.add(object.id);
+    }
     if (object.primitiveId) primitiveIds.add(object.primitiveId);
   }
 
@@ -398,7 +406,7 @@ function buildDrcViolation(
     layer,
     nets: Array.from(nets),
     coordinates: extractViolationCoordinates(rec, message),
-    evidence: extractViolationEvidence({ ...errData, ...rec }, message),
+    evidence: drcRecordEvidence(rec, errData, message),
     raw: rawOut
   };
   if (layerIds.length) violation.layerIds = layerIds;
@@ -429,6 +437,57 @@ function composeDrcRecordMessage(
   return parts.length ? parts.join(", ") : undefined;
 }
 
+/**
+ * Verbose clearance leaves explain "{obj1} to {obj2} distance is {minDistance}, should be {shouldBe}" with
+ * `explanation.param` `{ minDistance: "0mm", shouldBe: ">= 0.254mm" }`: there `minDistance` is the measured distance
+ * and `shouldBe` the rule. Without `shouldBe`, IPCB_DrcViolation semantics apply (`clearance` actual, `minDistance` rule).
+ */
+function drcRecordEvidence(
+  rec: Record<string, unknown>,
+  errData: Record<string, unknown>,
+  message: string
+): DrcEvidence | undefined {
+  const param = drcExplanationParam(rec);
+  const present = (...values: unknown[]): unknown =>
+    values.find((value) => typeof value === "number" || (typeof value === "string" && value.trim() !== ""));
+  const shouldBe = present(param.shouldBe, errData.shouldBe, rec.shouldBe);
+  if (shouldBe !== undefined) {
+    const actual = parseDrcMeasure(present(param.minDistance, errData.minDistance, rec.minDistance, rec.distance));
+    const expected = parseDrcMeasure(shouldBe);
+    if (actual || expected) {
+      const evidence: DrcEvidence = {};
+      if (actual) evidence.actual = actual.value;
+      if (expected) evidence.expected = expected.value;
+      const unit = actual?.unit ?? expected?.unit;
+      if (unit) evidence.unit = unit;
+      if (actual && expected && actual.unit === expected.unit) {
+        evidence.difference = Number((actual.value - expected.value).toFixed(4));
+      }
+      evidence.description = `Distance ${actual?.text ?? "unknown"}, should be ${expected?.text ?? "unknown"}`;
+      return evidence;
+    }
+  }
+  return extractViolationEvidence({ ...errData, ...rec }, message);
+}
+
+/** `"0mm"` → `{ value: 0, unit: "mm" }`; `">= 0.254mm"` → `{ value: 0.254, unit: "mm" }`. */
+function parseDrcMeasure(value: unknown): { value: number; unit?: string; text: string } | undefined {
+  if (typeof value === "number") return { value, text: String(value) };
+  if (typeof value !== "string") return undefined;
+  const match = value.match(/(-?\d+(?:\.\d+)?)\s*(mm|mil|inch|in)?/i);
+  if (!match) return undefined;
+  const measure: { value: number; unit?: string; text: string } = { value: Number(match[1]), text: value.trim() };
+  if (match[2]) measure.unit = match[2].toLowerCase();
+  return measure;
+}
+
+function drcExplanationParam(rec: Record<string, unknown>): Record<string, unknown> {
+  const explanation = rec.explanation;
+  return isRecord(explanation) && isRecord((explanation as Record<string, unknown>).param)
+    ? ((explanation as Record<string, unknown>).param as Record<string, unknown>)
+    : {};
+}
+
 /** `errData` of a record: top-level, or inside `explanation` (verbose check() leaves). */
 function drcErrData(rec: Record<string, unknown>): Record<string, unknown> | undefined {
   if (isRecord(rec.errData)) return rec.errData as Record<string, unknown>;
@@ -450,7 +509,7 @@ export function drcRecordLayerIds(raw: unknown): number[] {
 /**
  * Renders EasyEDA's explanation text: `{ str: "{obj1} is disconnected from other objects of the same network" }`
  * with `{obj1}` → `SMD Pad (CGND): TP2_1` (the record's obj1 `typeName` + `suffix`, as the DRC panel shows it).
- * Other `{key}` placeholders come from `errData`, the record, then `explanation.param`.
+ * Other `{key}` placeholders come from `explanation.param`, `errData`, then the record.
  */
 function renderDrcExplanation(rec: Record<string, unknown>, objects: DrcObjectRef[]): string | undefined {
   const explanation = rec.explanation;
@@ -461,10 +520,7 @@ function renderDrcExplanation(rec: Record<string, unknown>, objects: DrcObjectRe
         ? pickString(explanation, ["str", "text", "message"])
         : undefined;
   if (!template?.trim()) return undefined;
-  const param =
-    isRecord(explanation) && isRecord((explanation as Record<string, unknown>).param)
-      ? ((explanation as Record<string, unknown>).param as Record<string, unknown>)
-      : {};
+  const param = drcExplanationParam(rec);
   const errData = drcErrData(rec) ?? {};
   return template
     .replace(/\{(\w+)\}/g, (whole, key: string) => {
@@ -475,8 +531,11 @@ function renderDrcExplanation(rec: Record<string, unknown>, objects: DrcObjectRe
         const object = objects[Number(objectIndex[1]) - 1];
         return described ?? (object ? formatDrcObject(object) : whole);
       }
-      const value = errData[key] ?? rec[key] ?? param[key];
-      return typeof value === "string" || typeof value === "number" ? String(value) : whole;
+      // `param` holds the panel's formatted values (`minDistance: "0mm"`, `shouldBe: ">= 0.254mm"`), errData raw ones.
+      const value = [param[key], errData[key], rec[key]].find(
+        (candidate) => (typeof candidate === "string" && candidate.trim() !== "") || typeof candidate === "number"
+      );
+      return value === undefined ? whole : String(value);
     })
     .trim();
 }
@@ -595,6 +654,14 @@ function recordDrcObjects(rec: Record<string, unknown>): DrcObjectRef[] {
       object.primitiveId = primitiveIds[i];
     });
   }
+  // Verbose leaves also carry the primitive ids as `errData.obj1` / `errData.obj2` strings.
+  const errData = drcErrData(rec);
+  if (errData && errData !== rec) {
+    objects.forEach((object, i) => {
+      const id = stringOrUndefined(errData[`obj${i + 1}`]);
+      if (!object.primitiveId && id) object.primitiveId = id;
+    });
+  }
   return objects;
 }
 
@@ -603,12 +670,12 @@ function describedDrcObject(value: Record<string, unknown>): DrcObjectRef | unde
   const kind = pickString(value, ["typeName", "type", "kind", "name"])?.trim();
   const suffix = pickString(value, ["suffix", "text", "label"])?.trim();
   if (!kind && !suffix) return undefined;
-  if (suffix) {
-    const [parsed] = parseDrcObjects(`${kind ?? "Object"} ${suffix}`);
-    if (parsed) return parsed;
-  }
   const object: DrcObjectRef = { kind: kind ?? "Object" };
-  const id = suffix?.replace(/^[:：]\s*/, "");
+  // Parse the suffix on its own: a kind can hold parentheses itself ("Copper Region(Filled)").
+  const match = suffix?.match(/^[(（]([^()（）]*)[)）]\s*(?:[:：]\s*(.+))?$/u);
+  const net = match?.[1]?.trim();
+  if (net) object.net = net;
+  const id = (match ? match[2] : suffix?.replace(/^[:：]\s*/, ""))?.trim();
   if (id) object.id = id;
   return object;
 }

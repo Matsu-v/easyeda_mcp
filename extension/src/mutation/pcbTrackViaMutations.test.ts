@@ -557,6 +557,101 @@ describe("pcbTrackViaMutations", () => {
       ).rejects.toThrow(/Unsupported via create option/);
     });
 
+    it("finds the track under new ids when EasyEDA merges the new line into collinear copper", async () => {
+      const api = createOfficialApi();
+      // EasyEDA drops the created line and extends an existing collinear CGND track over it.
+      api.pcb_PrimitiveLine.create.mockImplementationOnce(async (...args: unknown[]) => makeLine("line-gone", args));
+      api.pcb_PrimitiveLine.getAll.mockResolvedValue([
+        makeLine("merged-7", ["CGND", 1, 0, 100, 300, 100, 20]),
+        makeLine("other-net", ["VIN", 1, 0, 100, 300, 100, 20])
+      ]);
+      const { result } = await prepareAndExecute(api, {
+        entity: "track",
+        action: "create",
+        net: "CGND",
+        startX: 100,
+        startY: 100,
+        endX: 300,
+        endY: 100,
+        lineWidth: 20
+      });
+      expect(result.readback).toMatchObject({
+        primitiveId: "merged-7",
+        primitiveIds: ["merged-7"],
+        createdId: "line-gone",
+        mergedOrSplit: true
+      });
+      expect((result.readback.warnings as string[])[0]).toContain("'line-gone' no longer exists");
+    });
+
+    it("finds both halves when the new line ends mid-track and EasyEDA splits it", async () => {
+      const api = createOfficialApi();
+      api.pcb_PrimitiveLine.create.mockImplementationOnce(async (...args: unknown[]) => makeLine("line-gone", args));
+      api.pcb_PrimitiveLine.getAll.mockResolvedValue([
+        makeLine("part-b", ["CGND", 1, 50, 0, 100, 0, 10]),
+        makeLine("part-a", ["CGND", 1, 0, 0, 50, 0, 10]),
+        makeLine("branch", ["CGND", 1, 50, 0, 50, 80, 10])
+      ]);
+      const { result } = await prepareAndExecute(api, {
+        entity: "track",
+        action: "create",
+        net: "CGND",
+        startX: 0,
+        startY: 0,
+        endX: 100,
+        endY: 0
+      });
+      expect(result.readback.primitiveIds).toEqual(["part-a", "part-b"]);
+    });
+
+    it("still reports readback_failed when no same-net copper covers the requested segment", async () => {
+      const api = createOfficialApi();
+      api.pcb_PrimitiveLine.create.mockImplementationOnce(async (...args: unknown[]) => makeLine("line-gone", args));
+      api.pcb_PrimitiveLine.getAll.mockResolvedValue([makeLine("short", ["CGND", 1, 0, 0, 40, 0, 10])]);
+      await expect(
+        prepareAndExecute(api, {
+          entity: "track",
+          action: "create",
+          net: "CGND",
+          startX: 0,
+          startY: 0,
+          endX: 100,
+          endY: 0
+        })
+      ).rejects.toMatchObject({ code: "readback_failed" });
+    });
+
+    it("warns after a via change that plane copper is not refilled", async () => {
+      const api: any = createOfficialApi();
+      api.pcb_Layer = {
+        getAllLayers: vi.fn(async () => [
+          { id: 1, name: "TopLayer", type: "SIGNAL", layerStatus: 1 },
+          { id: 15, name: "GND", type: "PLANE", layerStatus: 1 },
+          { id: 18, name: "GND2", type: "PLANE", layerStatus: 1 },
+          { id: 20, name: "Inner6", type: "PLANE", layerStatus: 0 }
+        ])
+      };
+      const { result } = await prepareAndExecute(api, { entity: "via", action: "create", net: "OUT_BB", x: 0, y: 0 });
+      expect(result.readback.planeLayers).toEqual([
+        { id: 15, name: "GND" },
+        { id: 18, name: "GND2" }
+      ]);
+      expect((result.readback.warnings as string[])[0]).toContain(
+        'Plane copper on Inner1 "GND" (layer 15), Inner4 "GND2" (layer 18) is not refilled'
+      );
+      expect((result.readback.warnings as string[])[0]).toContain('layer: "planes"');
+
+      const noPlanes = createOfficialApi();
+      const { result: plain } = await prepareAndExecute(noPlanes, {
+        entity: "via",
+        action: "create",
+        net: "OUT_BB",
+        x: 0,
+        y: 0
+      });
+      expect(plain.readback.warnings).toBeUndefined();
+    });
+
     it("reports create_failed when EasyEDA returns no via", async () => {
       const api = createOfficialApi();
       api.pcb_PrimitiveVia.create.mockResolvedValueOnce(undefined as any);

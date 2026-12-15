@@ -551,10 +551,21 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
         action: z
           .enum(["create", "modify", "delete", "rebuild"])
           .describe("Action: 'create', 'modify', 'delete', or 'rebuild' (rebuild applies to copperZone)."),
-        zoneId: z.string().min(1).optional().describe("Primitive ID of copper zone to modify, delete, or rebuild."),
+        zoneId: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            "Primitive ID of copper zone to modify, delete, or rebuild. For rebuild it may be a plane zone id (refilled through its layer)."
+          ),
         keepoutId: z.string().min(1).optional().describe("Primitive ID of keepout to modify or delete."),
         net: z.string().min(1).optional().describe("Net name for copper zone creation (e.g. 'GND', 'VCC')."),
-        layer: z.union([z.string(), z.number()]).optional().describe("Placement layer (default: 1 / TopLayer)."),
+        layer: z
+          .union([z.string(), z.number()])
+          .optional()
+          .describe(
+            "Placement layer (default: 1 / TopLayer). For rebuild: layer id or name ('Inner1' or the board's name such as 'GND'), a comma-separated list, or 'planes' for all inner plane layers (refills plane zones)."
+          ),
         points: z
           .array(z.object({ x: z.number(), y: z.number() }))
           .optional()

@@ -100,6 +100,10 @@ export interface RebuildSummary {
   method: string;
   pouredCount: number;
   poured: Array<{ pourPrimitiveId?: string; layer?: unknown; fillCount: number }>;
+  /** Poured copper without a pour frame: inner plane copper (`IPCB_PrimitivePoured.pourPrimitiveId` is undefined). */
+  planePouredCount: number;
+  /** Whether the API used also refills inner plane copper (`rebuildCopperRegions` does not). */
+  includesPlanes: boolean;
 }
 
 export const CLEARANCE_NOT_APPLIED =
@@ -180,6 +184,86 @@ export function tryResolveCopperLayer(raw: unknown): number | undefined {
     return isCopperLayerId(id) ? id : undefined;
   }
   return undefined;
+}
+
+export interface BoardCopperLayer {
+  id: number;
+  name: string;
+  /** `EPCB_LayerType.INTERNAL_ELECTRICAL` (`'PLANE'`): an inner plane layer, filled by plane zones. */
+  plane: boolean;
+}
+
+/**
+ * Copper layers in use on the board, from `pcb_Layer.getAllLayers()` (`IPCB_LayerItem { id, name, type, layerStatus }`).
+ * Layers with `layerStatus` 0 (`NOT_USED`) are skipped. Empty when the API is missing or fails.
+ */
+export async function readBoardCopperLayers(eda: EasyEdaApi): Promise<BoardCopperLayer[]> {
+  const layers = toArray(await optionalCall(() => eda.pcb_Layer?.getAllLayers?.()));
+  const result: BoardCopperLayer[] = [];
+  for (const layer of layers) {
+    if (!isRecord(layer)) continue;
+    const item = layer as Record<string, unknown>;
+    const id = numeric(item.id ?? item.layerId);
+    if (id === undefined || !isCopperLayerId(id)) continue;
+    if (numeric(item.layerStatus) === 0) continue;
+    const name = stringOrUndefined(item.name ?? item.layerName) ?? copperLayerName(id) ?? `Layer${id}`;
+    const type = String(item.type ?? item.layerType ?? "").toUpperCase();
+    result.push({ id, name, plane: type === "PLANE" });
+  }
+  return result;
+}
+
+/** `Inner1 "GND" (layer 15)`, or `Inner1 (layer 15)` when the board keeps the default name. */
+export function describeCopperLayer(id: number, boardLayers: BoardCopperLayer[] = []): string {
+  const fallback = copperLayerName(id) ?? `Layer${id}`;
+  const name = boardLayers.find((layer) => layer.id === id)?.name;
+  return name && name !== fallback ? `${fallback} "${name}" (layer ${id})` : `${fallback} (layer ${id})`;
+}
+
+/**
+ * Resolves one or more copper layers for a refill: a layer id, a name ('Inner1', 'BottomLayer', or the board's own
+ * layer name such as 'GND'), a comma-separated list of those, or 'planes' for every inner plane layer.
+ */
+export function resolveCopperLayers(raw: unknown, boardLayers: BoardCopperLayer[]): number[] {
+  const tokens =
+    typeof raw === "string"
+      ? raw
+          .split(/[,;]/)
+          .map((token) => token.trim())
+          .filter(Boolean)
+      : [raw];
+  const ids: number[] = [];
+  const add = (id: number) => {
+    if (!ids.includes(id)) ids.push(id);
+  };
+  for (const token of tokens) {
+    if (typeof token === "string" && /^(?:all)?planes?$/i.test(token.replace(/[\s_-]/g, ""))) {
+      const planes = boardLayers.filter((layer) => layer.plane);
+      if (!planes.length) {
+        throw apiError(
+          "not_found",
+          "This PCB has no inner plane layers (pcb_Layer.getAllLayers lists none of type 'PLANE')."
+        );
+      }
+      planes.forEach((layer) => add(layer.id));
+      continue;
+    }
+    const id =
+      tryResolveCopperLayer(token) ??
+      (typeof token === "string"
+        ? boardLayers.find((layer) => layer.name.toLowerCase() === token.toLowerCase())?.id
+        : undefined);
+    if (id === undefined) {
+      const known = boardLayers.map((layer) => describeCopperLayer(layer.id, boardLayers)).join(", ");
+      throw apiError(
+        "invalid_parameters",
+        `Layer '${String(token)}' is not a copper layer. Use a layer id, 'TopLayer', 'BottomLayer', 'Inner1'..'Inner30', ` +
+          `a board layer name, or 'planes'${known ? ` (board copper layers: ${known})` : ""}.`
+      );
+    }
+    add(id);
+  }
+  return ids;
 }
 
 export function resolveCopperLayer(raw: unknown, fallback = 1): number {
@@ -417,6 +501,43 @@ async function collectPouredPourIds(eda: EasyEdaApi): Promise<Set<string> | unde
     if (id) ids.add(id);
   }
   return ids;
+}
+
+/**
+ * Layer of a poured-copper primitive, matched by its own id or its pour frame id. Plane zones are not exposed as
+ * primitives, but their poured copper is (without a pour frame id). `undefined` when nothing matches.
+ */
+export async function findPouredCopperLayer(eda: EasyEdaApi, primitiveId: string): Promise<number | undefined> {
+  if (!eda.pcb_PrimitivePoured?.getAll) return undefined;
+  const id = primitiveId.toLowerCase();
+  for (const item of toArray(await optionalCall(() => eda.pcb_PrimitivePoured.getAll()))) {
+    const ownId = stringOrUndefined(readState(item, "getState_PrimitiveId"))?.toLowerCase();
+    const pourId = stringOrUndefined(readState(item, "getState_PourPrimitiveId"))?.toLowerCase();
+    if (ownId !== id && pourId !== id) continue;
+    const layer = numeric(readState(item, "getState_Layer"));
+    if (isCopperLayerId(layer)) return layer;
+  }
+  return undefined;
+}
+
+/**
+ * Warning for a via change on a board with inner plane layers: EasyEDA does not refill plane copper when a via is
+ * placed, moved or deleted, so the plane can short the via (DRC "Plane Zone to Via", "Hole to Plane Zone").
+ */
+export async function planeRefillAdvice(
+  eda: EasyEdaApi
+): Promise<{ planeLayers: Array<{ id: number; name: string }>; warning: string } | undefined> {
+  const boardLayers = await readBoardCopperLayers(eda);
+  const planes = boardLayers.filter((layer) => layer.plane);
+  if (!planes.length) return undefined;
+  const names = planes.map((layer) => describeCopperLayer(layer.id, boardLayers)).join(", ");
+  return {
+    planeLayers: planes.map(({ id, name }) => ({ id, name })),
+    warning:
+      `Plane copper on ${names} is not refilled after a via change, so a plane of another net can still touch this via ` +
+      `(DRC "Plane Zone to Via" / "Hole to Plane Zone", a short in the Gerbers). Refill it with ` +
+      `easyeda_prepare_copper_keepout { entity: "copperZone", action: "rebuild", layer: "planes" }.`
+  };
 }
 
 /**
@@ -785,22 +906,29 @@ export async function deleteNativeZone(
   return { method: `${apiName}.delete`, orphanPouredRemoved };
 }
 
-function summarizePoured(result: unknown, method: string): RebuildSummary {
+function summarizePoured(result: unknown, method: string, includesPlanes = false): RebuildSummary {
   const poured = toArray(result).map((item) => ({
     pourPrimitiveId: stringOrUndefined(readState(item, "getState_PourPrimitiveId")),
     layer: readState(item, "getState_Layer"),
     fillCount: toArray(readState(item, "getState_PourFills")).length
   }));
-  return { method, pouredCount: poured.length, poured };
+  return {
+    method,
+    pouredCount: poured.length,
+    poured,
+    planePouredCount: poured.filter((item) => !item.pourPrimitiveId).length,
+    includesPlanes
+  };
 }
 
 /**
- * Refills pours through the native API.
+ * Refills pours through the native API. `rebuildCopperRegionsByLayer` and `rebuildAllCopperRegions` also refill
+ * inner plane copper (plane zones); `rebuildCopperRegions` only refills pours.
  * Returns `null` when the native rebuild API is missing, so callers can fall back.
  */
 export async function rebuildNativeCopper(
   eda: EasyEdaApi,
-  target: { zoneId?: string; layer?: number; pour?: unknown } = {}
+  target: { zoneId?: string; layer?: number | number[]; pour?: unknown } = {}
 ): Promise<RebuildSummary | null> {
   const pourApi = eda.pcb_PrimitivePour;
   if (!pourApi) return null;
@@ -823,11 +951,12 @@ export async function rebuildNativeCopper(
   if (target.layer !== undefined && pourApi.rebuildCopperRegionsByLayer) {
     return summarizePoured(
       await pourApi.rebuildCopperRegionsByLayer(target.layer),
-      "pcb_PrimitivePour.rebuildCopperRegionsByLayer"
+      "pcb_PrimitivePour.rebuildCopperRegionsByLayer",
+      true
     );
   }
   if (pourApi.rebuildAllCopperRegions) {
-    return summarizePoured(await pourApi.rebuildAllCopperRegions(), "pcb_PrimitivePour.rebuildAllCopperRegions");
+    return summarizePoured(await pourApi.rebuildAllCopperRegions(), "pcb_PrimitivePour.rebuildAllCopperRegions", true);
   }
   if (pourApi.rebuildCopperRegions) {
     return summarizePoured(await pourApi.rebuildCopperRegions(), "pcb_PrimitivePour.rebuildCopperRegions");

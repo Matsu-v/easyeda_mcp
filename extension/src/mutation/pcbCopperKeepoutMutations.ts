@@ -20,14 +20,18 @@ import {
   copperLayerName,
   createNativeZone,
   deleteNativeZone,
+  describeCopperLayer,
+  findPouredCopperLayer,
   hasNativeFillApi,
   hasNativePourApi,
   listNativeCopperZones,
   modifyNativeZone,
   parseCreateOptions,
   pointsToPolygonSource,
+  readBoardCopperLayers,
   rebuildNativeCopper,
   resolveCopperLayer,
+  resolveCopperLayers,
   resolveZoneFill,
   tryResolveCopperLayer,
   tryRebuildPour,
@@ -100,7 +104,10 @@ export type PcbCopperKeepoutOperation =
       entity: "copperZone";
       action: "rebuild";
       zoneId?: string;
-      layer?: number;
+      /** One layer id, or several (`rebuildCopperRegionsByLayer` takes both); inner layers include plane copper. */
+      layer?: number | number[];
+      /** A plane zone id (not a primitive the API lists); its layer is refilled instead. */
+      planeZoneId?: string;
     }
   | {
       entity: "keepout";
@@ -927,27 +934,55 @@ async function prepareCopperZoneMutation(
         "EasyEDA Pro API eda.pcb_PrimitivePour.rebuildAllCopperRegions / rebuildCopperRegions is unavailable in this context."
       );
     }
-    const zoneId = pickString(params, ["zoneId", "primitiveId", "id"]);
-    const layer = !zoneId && params.layer !== undefined ? resolveCopperLayer(params.layer) : undefined;
+    const requestedZoneId = pickString(params, ["zoneId", "primitiveId", "id"]);
+    const boardLayers = await readBoardCopperLayers(eda);
+    let layers = params.layer !== undefined ? resolveCopperLayers(params.layer, boardLayers) : [];
     const { zones } = await fetchPcbCopperZones(eda, { limit: 500 });
-    if (zoneId) {
-      const zone = await findCopperZone(eda, zoneId);
-      if (zone.kind === "fill") {
-        throw apiError("invalid_parameters", `'${zoneId}' is a static copper fill; only pours are refilled.`);
+    let zoneId = requestedZoneId;
+    let planeZoneId: string | undefined;
+    if (requestedZoneId) {
+      const { zones: matches } = await fetchPcbCopperZones(eda, { primitiveId: requestedZoneId, limit: 1 });
+      const zone = matches[0];
+      if (zone?.kind === "fill") {
+        throw apiError("invalid_parameters", `'${requestedZoneId}' is a static copper fill; only pours are refilled.`);
+      }
+      if (!zone) {
+        // Plane zones (inner plane layers) are not primitives the API lists; refill their layer instead.
+        const pouredLayer = layers.length ? undefined : await findPouredCopperLayer(eda, requestedZoneId);
+        if (pouredLayer !== undefined) layers = [pouredLayer];
+        if (!layers.length) {
+          const planes = boardLayers.filter((layer) => layer.plane);
+          const planeHint = planes.length
+            ? ` If it is a plane zone (DRC "Plane Zone"), EasyEDA has no per-zone refill: rebuild its layer instead with layer: ${planes
+                .map((layer) => `${layer.id} (${layer.name})`)
+                .join(" or ")}, or layer: "planes" for all plane layers.`
+            : " Plane zones are refilled by layer: pass layer (e.g. 15 for Inner1) instead of zoneId.";
+          throw apiError(
+            "not_found",
+            `Copper zone with primitiveId '${requestedZoneId}' is not a copper pour or fill on the active PCB.${planeHint}`
+          );
+        }
+        planeZoneId = requestedZoneId;
+        zoneId = undefined;
       }
     }
+    const layer = zoneId ? undefined : layers.length === 1 ? layers[0] : layers.length ? layers : undefined;
+    const layerList = layers.map((id) => describeCopperLayer(id, boardLayers)).join(", ");
     const pours = zones.filter((z) => z.kind !== "fill");
     const impact = zoneId
       ? `Refills copper pour ${zoneId}.`
-      : layer !== undefined
-        ? `Refills all copper pours on ${copperLayerName(layer) ?? layer} (layer ${layer}).`
-        : `Refills all copper pours across the entire PCB (${pours.length} pour(s)), including inner plane copper.`;
+      : planeZoneId
+        ? `Refills all copper on ${layerList}, including plane zone ${planeZoneId}. EasyEDA has no per-zone plane refill, so the whole layer is refilled.`
+        : layer !== undefined
+          ? `Refills all copper pours and plane copper on ${layerList}.`
+          : `Refills all copper pours across the entire PCB (${pours.length} pour(s)), including inner plane copper.`;
 
     const operation: CopperZoneOperation = {
       entity: "copperZone",
       action: "rebuild",
       ...(zoneId ? { zoneId } : {}),
-      ...(layer !== undefined ? { layer } : {})
+      ...(layer !== undefined ? { layer } : {}),
+      ...(planeZoneId ? { planeZoneId } : {})
     };
     const record = extensionMutations.prepare({
       domain: "pcb",
@@ -958,12 +993,12 @@ async function prepareCopperZoneMutation(
         totalZones: zones.length,
         zones: zones.map((z) => ({ id: z.primitiveId, net: z.net, kind: z.kind, isPoured: z.isPoured }))
       },
-      requestedAfter: { rebuilt: true, zoneId, layer },
+      requestedAfter: { rebuilt: true, zoneId, layer, ...(planeZoneId ? { planeZoneId } : {}) },
       changedKeys: ["rebuilt"],
       scope: zoneId
         ? `copperZone:rebuild:${zoneId}`
         : layer !== undefined
-          ? `copperZone:rebuild:layer=${layer}`
+          ? `copperZone:rebuild:layer=${layers.join(",")}`
           : `copperZone:rebuild:all`,
       impact,
       ttlMs: PREVIEW_TTL_MS
@@ -1128,16 +1163,31 @@ async function executeCopperZoneMutation(
       method = "none";
     }
 
+    const warnings: string[] = [];
+    if ((op.planeZoneId || op.layer !== undefined) && native && !native.includesPlanes) {
+      warnings.push(
+        `${native.method} does not refill plane copper in this EasyEDA version; refill the plane zones by hand in EasyEDA.`
+      );
+    }
     const { total, zones } = await fetchPcbCopperZones(eda, { limit: 100 });
     return {
       executed: true,
       readback: {
         action: "rebuildCopper",
         rebuilt: true,
-        zoneId: op.zoneId ?? "all",
+        zoneId: op.zoneId ?? op.planeZoneId ?? "all",
+        ...(op.planeZoneId ? { planeZoneId: op.planeZoneId } : {}),
         ...(op.layer !== undefined ? { layer: op.layer } : {}),
         method,
-        ...(native ? { pouredCount: native.pouredCount, poured: native.poured } : {}),
+        ...(native
+          ? {
+              pouredCount: native.pouredCount,
+              planePouredCount: native.planePouredCount,
+              includesPlanes: native.includesPlanes,
+              poured: native.poured
+            }
+          : {}),
+        ...(warnings.length ? { warnings } : {}),
         totalZones: total,
         zones: zones.map((z) => ({ primitiveId: z.primitiveId, kind: z.kind, net: z.net, isPoured: z.isPoured }))
       }

@@ -847,17 +847,17 @@ Supports:
 - **`create`**: Adds copper zones or keepout regions using either explicit polygon `points` array or bounding rectangle shortcut (`x`, `y`, `width`, `height`).
 - **`modify`**: Modifies net, layer, clearance, fillType, or boundary points of existing zones/keepouts.
 - **`delete`**: Removes copper zones or keepouts with readback verification.
-- **`rebuild`**: Triggers full copper pour recalculation across all zones or a specific copper zone.
+- **`rebuild`**: Refills copper: one pour (`zoneId`), one or more layers (`layer`), or the whole board. A layer refill also refills the plane copper on inner plane layers. Plane zones are not primitives the API lists: for a plane zone id (e.g. from a DRC `Plane Zone` object) pass its `layer` too, or the bridge finds the layer from the zone's poured copper; otherwise the error names the plane layers to pass. The readback reports `planePouredCount`, `includesPlanes` and a warning when the available API skips plane copper.
 
 Returns `mutationId`, exact confirmation token `CONFIRM pcb:<action> <mutationId>`, and structured `preview`. Previews expire after 5 minutes and require execution via `easyeda_confirmed_action` with `action="mutation"`.
 
 **Parameters:**
 - **`entity`** (`"copperZone" | "keepout"`, **required**): Entity type to mutate.
 - **`action`** (`"create" | "modify" | "delete" | "rebuild"`, **required**): Operation to stage.
-- **`zoneId`** (`string`, _optional_): Primitive ID of copper zone to modify, delete, or rebuild.
+- **`zoneId`** (`string`, _optional_): Primitive ID of copper zone to modify, delete, or rebuild. For `rebuild` it may be a plane zone id (refilled by layer).
 - **`keepoutId`** (`string`, _optional_): Primitive ID of keepout to modify or delete.
 - **`net`** (`string`, _optional_): Net name for copper zone creation (e.g. `"GND"`, `"VCC"`).
-- **`layer`** (`string | number`, _optional_, default: `1`): Placement layer (e.g. `1`, `"TopLayer"`, or `"AllLayers"` for keepouts).
+- **`layer`** (`string | number`, _optional_, default: `1`): Placement layer (e.g. `1`, `"TopLayer"`, or `"AllLayers"` for keepouts). For `rebuild`: a layer id or name (`"Inner1"`, or the board's own name such as `"GND"`), a comma-separated list (`"GND, GND2"`), or `"planes"` for every inner plane layer.
 - **`points`** (`array`, _optional_): Array of boundary vertex coordinates (`[{ x, y }]`). Minimum 3 vertices. Copper zones use native PCB units (mil) with Y up, the same frame as tracks, pads and vias.
 - **`x`** (`number`, _optional_): Shortcut start X coordinate in mm for rectangular area.
 - **`y`** (`number`, _optional_): Shortcut start Y coordinate in mm for rectangular area.

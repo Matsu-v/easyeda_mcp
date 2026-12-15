@@ -11,7 +11,7 @@ import {
 } from "../helpers.js";
 import { assertDocumentTargetMatch, extractDocumentIdentity } from "../identity.js";
 import { extensionMutations } from "./mutationManager.js";
-import { resolveCopperLayer, trimTrailingUndefined } from "./pcbCopperPour.js";
+import { planeRefillAdvice, resolveCopperLayer, trimTrailingUndefined } from "./pcbCopperPour.js";
 import type { EasyEdaApi } from "../types.js";
 
 /**
@@ -671,6 +671,57 @@ export async function preparePcbTrackViaMutation(
   throw apiError("invalid_parameters", `Unsupported track/via mutation operation '${entity}:${action}'.`);
 }
 
+/** Distance tolerance (mil) when matching a created track against merged or split copper. */
+const TRACK_MATCH_TOLERANCE_MIL = 1;
+
+/**
+ * Same-net, same-layer tracks that lie on the line of `segment` and together cover it from start to end, sorted
+ * along the segment. `undefined` when they do not cover it. Coordinates in mil.
+ */
+export function findTracksCoveringSegment(
+  tracks: NormalizedPcbTrack[],
+  segment: { net?: string; layer: number | string; startX: number; startY: number; endX: number; endY: number }
+): NormalizedPcbTrack[] | undefined {
+  const tolerance = TRACK_MATCH_TOLERANCE_MIL;
+  const dx = segment.endX - segment.startX;
+  const dy = segment.endY - segment.startY;
+  const length = Math.hypot(dx, dy);
+  const net = (segment.net ?? "").toLowerCase();
+  const offLine = (x: number, y: number): number =>
+    length === 0
+      ? Math.hypot(x - segment.startX, y - segment.startY)
+      : Math.abs((x - segment.startX) * dy - (y - segment.startY) * dx) / length;
+  const along = (x: number, y: number): number =>
+    length === 0 ? 0 : ((x - segment.startX) * dx + (y - segment.startY) * dy) / length;
+
+  const spans: Array<{ track: NormalizedPcbTrack; from: number; to: number }> = [];
+  for (const track of tracks) {
+    if (String(track.layer) !== String(segment.layer)) continue;
+    if ((track.net ?? "").toLowerCase() !== net) continue;
+    if (offLine(track.startX, track.startY) > tolerance || offLine(track.endX, track.endY) > tolerance) continue;
+    const a = along(track.startX, track.startY);
+    const b = along(track.endX, track.endY);
+    const from = Math.max(Math.min(a, b), 0);
+    const to = Math.min(Math.max(a, b), length);
+    if (length > tolerance && to - from <= tolerance) continue; // touches the segment line outside it
+    spans.push({ track, from, to });
+  }
+  if (!spans.length) return undefined;
+  spans.sort((p, q) => p.from - q.from);
+  let reach = 0;
+  for (const span of spans) {
+    if (span.from > reach + tolerance) return undefined;
+    reach = Math.max(reach, span.to);
+  }
+  return reach >= length - tolerance ? spans.map((span) => span.track) : undefined;
+}
+
+/** Plane-refill warning for a via change; never fails the mutation. */
+async function viaPlaneAdvice(eda: EasyEdaApi): Promise<Record<string, unknown>> {
+  const advice = await optionalCall(() => planeRefillAdvice(eda));
+  return advice ? { planeLayers: advice.planeLayers, warnings: [advice.warning] } : {};
+}
+
 export async function executePcbTrackViaMutation(
   api: () => EasyEdaApi,
   op: PcbTrackViaOperation,
@@ -716,23 +767,52 @@ export async function executePcbTrackViaMutation(
       );
 
       // Readback verification
-      const { tracks } = await fetchPcbTracks(
-        eda,
-        createdId ? { primitiveId: createdId, limit: 1 } : { net: op.net, layer, limit: 10 }
-      );
-
-      const matchedTrack = createdId ? tracks.find((t) => t.primitiveId === createdId) : tracks[0];
-      if (!matchedTrack) {
-        throw apiError("readback_failed", "Created PCB track could not be verified on readback.");
+      const matchedTrack = createdId
+        ? (await fetchPcbTracks(eda, { primitiveId: createdId, limit: 1 })).tracks.find(
+            (t) => t.primitiveId === createdId
+          )
+        : undefined;
+      if (matchedTrack) {
+        return {
+          executed: true,
+          readback: {
+            action: "createTrack",
+            primitiveId: matchedTrack.primitiveId,
+            method,
+            track: matchedTrack
+          }
+        };
       }
 
+      // EasyEDA merges a new line into collinear same-net copper, or splits a track where the new line ends on it;
+      // the created id is then gone, but the copper is there under other ids.
+      const segment = { net: op.net, layer, startX: op.startX, startY: op.startY, endX: op.endX, endY: op.endY };
+      const { tracks: sameNetTracks } = await fetchPcbTracks(eda, { net: op.net, layer, limit: 500 });
+      const covering = findTracksCoveringSegment(sameNetTracks, segment);
+      if (!covering) {
+        throw apiError(
+          "readback_failed",
+          `Created PCB track${createdId ? ` '${createdId}'` : ""} could not be verified on readback: no track on layer ${layer}` +
+            ` (net ${op.net || "none"}) covers (${op.startX}, ${op.startY}) to (${op.endX}, ${op.endY}).`
+        );
+      }
+      const coveringIds = covering.map((t) => t.primitiveId);
       return {
         executed: true,
         readback: {
           action: "createTrack",
-          primitiveId: matchedTrack.primitiveId,
+          primitiveId: coveringIds[0],
+          primitiveIds: coveringIds,
+          ...(createdId ? { createdId } : {}),
+          mergedOrSplit: true,
           method,
-          track: matchedTrack
+          track: covering[0],
+          tracks: covering,
+          warnings: [
+            `EasyEDA merged or split the new track with existing ${op.net || "unnamed-net"} copper on layer ${layer}` +
+              `${createdId ? `, so '${createdId}' no longer exists` : ""}. The requested segment is covered by track(s) ` +
+              `${coveringIds.join(", ")}; use those ids for later edits.`
+          ]
         }
       };
     }
@@ -836,7 +916,8 @@ export async function executePcbTrackViaMutation(
           action: "createVia",
           primitiveId: matchedVia.primitiveId,
           method: "pcb_PrimitiveVia.create",
-          via: matchedVia
+          via: matchedVia,
+          ...(await viaPlaneAdvice(eda))
         }
       };
     }
@@ -858,7 +939,8 @@ export async function executePcbTrackViaMutation(
           action: "modifyVia",
           primitiveId: op.viaId,
           before,
-          via: modifiedVia
+          via: modifiedVia,
+          ...(await viaPlaneAdvice(eda))
         }
       };
     }
@@ -878,7 +960,8 @@ export async function executePcbTrackViaMutation(
         readback: {
           action: "deleteVia",
           primitiveId: op.viaId,
-          deleted: true
+          deleted: true,
+          ...(await viaPlaneAdvice(eda))
         }
       };
     }
