@@ -13,6 +13,7 @@ import {
 } from "./diagnostics.js";
 import { apiError, ensureApi, log, normalizeError, optionalCall, sanitize, showMessage } from "./helpers.js";
 import { extractDocumentIdentity } from "./identity.js";
+import { claimActiveInstance, createInstanceId, supersedingInstance, type InstanceClaim } from "./instance.js";
 import type { EasyEdaApi } from "./types.js";
 
 export const WS_ID = "easyeda-mcp-bridge";
@@ -29,6 +30,9 @@ export type ConnectionState = {
   lastAttemptAt?: string;
   connectedOnce: boolean;
   compatibility: ProtocolCompatibility;
+  /** Set when a newer instance of this extension took over the bridge; a retired instance stays silent. */
+  retired: boolean;
+  supersededBy?: InstanceClaim;
   reconnectTimer?: ReturnType<typeof setTimeout>;
   openTimeoutTimer?: ReturnType<typeof setTimeout>;
   heartbeatTimer?: ReturnType<typeof setInterval>;
@@ -40,6 +44,8 @@ export interface BridgeConnectionOptions {
   onMessage: (raw: string) => Promise<void>;
   getCapabilities: () => Record<string, unknown>;
   onConnectionChanged?: () => void;
+  /** Id of this extension load; generated when omitted. */
+  instanceId?: string;
 }
 
 export interface BridgeConnection {
@@ -51,16 +57,21 @@ export interface BridgeConnection {
   emitStatusUpdate(): Promise<void>;
   collectDiagnostics(): Promise<Record<string, unknown>>;
   getState(): Readonly<ConnectionState>;
+  getInstanceId(): string;
+  /** Whether this instance should answer a call (the server may address one instance explicitly). */
+  acceptsCall(targetInstanceId?: string): boolean;
 }
 
 export function createBridgeConnection(options: BridgeConnectionOptions): BridgeConnection {
   const { api, bridgeConfig, onMessage, getCapabilities, onConnectionChanged } = options;
+  const instanceId = options.instanceId ?? createInstanceId();
 
   const connectionState: ConnectionState = {
     phase: "idle",
     attemptIndex: 0,
     connectedOnce: false,
-    compatibility: evaluateProtocolCompatibility(PROTOCOL_VERSION)
+    compatibility: evaluateProtocolCompatibility(PROTOCOL_VERSION),
+    retired: false
   };
 
   function clearOpenTimeout(): void {
@@ -80,6 +91,27 @@ export function createBridgeConnection(options: BridgeConnectionOptions): Bridge
       clearInterval(connectionState.heartbeatTimer);
       connectionState.heartbeatTimer = undefined;
     }
+  }
+
+  // While this instance's own claim is being written, storage may still name the previous instance.
+  let claimInFlight: Promise<boolean> | undefined;
+
+  /** Retires this instance when a newer one has claimed the bridge. Returns `true` when retired. */
+  function retireIfSuperseded(): boolean {
+    if (claimInFlight) return false;
+    const newer = supersedingInstance(api(), instanceId);
+    if (!newer) return false;
+    if (!connectionState.retired) {
+      connectionState.retired = true;
+      connectionState.supersededBy = newer;
+      resetConnectionTimers();
+      connectionState.phase = "idle";
+      log(
+        "warn",
+        `EasyEDA MCP Bridge instance ${instanceId} (${EXTENSION_VERSION}) retired: instance ${newer.instanceId} (${newer.version}) took over.`
+      );
+    }
+    return true;
   }
 
   function send(message: Record<string, unknown>): void {
@@ -102,6 +134,7 @@ export function createBridgeConnection(options: BridgeConnectionOptions): Bridge
       connected: connectionState.phase === "connected",
       connectionState: connectionState.phase,
       extensionVersion: EXTENSION_VERSION,
+      instanceId,
       protocolVersion: PROTOCOL_VERSION,
       compatibility: connectionState.compatibility,
       capabilities: getCapabilities(),
@@ -129,6 +162,7 @@ export function createBridgeConnection(options: BridgeConnectionOptions): Bridge
       clearInterval(connectionState.heartbeatTimer);
     }
     connectionState.heartbeatTimer = setInterval(() => {
+      if (retireIfSuperseded()) return;
       void emitStatusUpdate().catch((error) => {
         handleConnectionFailure(normalizeError(error), {
           manual: false,
@@ -142,6 +176,10 @@ export function createBridgeConnection(options: BridgeConnectionOptions): Bridge
     error: BridgeErrorMessage["error"],
     failureOptions: { manual: boolean; shouldRetry: boolean }
   ): void {
+    if (connectionState.retired) {
+      resetConnectionTimers();
+      return;
+    }
     onConnectionChanged?.();
     clearOpenTimeout();
     if (connectionState.heartbeatTimer) {
@@ -174,6 +212,20 @@ export function createBridgeConnection(options: BridgeConnectionOptions): Bridge
   }
 
   async function startBridge(startOptions: { reason: string; manual: boolean }): Promise<void> {
+    if (startOptions.reason === "retry") {
+      // A retry never takes the bridge back from a newer instance.
+      if (retireIfSuperseded()) return;
+    } else {
+      // Activation, Connect and Reconnect make this instance the active one.
+      connectionState.retired = false;
+      connectionState.supersededBy = undefined;
+      const claim = claimActiveInstance(api(), instanceId, EXTENSION_VERSION);
+      claimInFlight = claim;
+      void claim.finally(() => {
+        if (claimInFlight === claim) claimInFlight = undefined;
+      });
+    }
+
     ensureApi("sys_WebSocket", "register", api());
     resetConnectionTimers();
     connectionState.phase = "connecting";
@@ -192,6 +244,13 @@ export function createBridgeConnection(options: BridgeConnectionOptions): Bridge
     }, openTimeoutMs);
 
     try {
+      // EasyEDA ignores the callbacks of register() while a socket with this id is active, and an older
+      // instance of this extension may own that socket. Close it so this instance's callbacks are bound.
+      try {
+        api().sys_WebSocket.close?.(WS_ID, 1000, `Replaced by EasyEDA MCP Bridge instance ${instanceId}`);
+      } catch (closeError) {
+        log("warn", "Could not close the previous MCP bridge socket", closeError);
+      }
       api().sys_WebSocket.register(
         WS_ID,
         wsUri,
@@ -212,6 +271,7 @@ export function createBridgeConnection(options: BridgeConnectionOptions): Bridge
             client: "easyeda-pro-extension",
             version: EXTENSION_VERSION,
             protocolVersion: PROTOCOL_VERSION,
+            instanceId,
             compatibility: connectionState.compatibility,
             capabilities: getCapabilities(),
             status: await getStatus()
@@ -270,6 +330,12 @@ export function createBridgeConnection(options: BridgeConnectionOptions): Bridge
     getStatus,
     emitStatusUpdate,
     collectDiagnostics: () => collectDiagnosticsHelper(api, bridgeConfig, connectionState),
-    getState: () => connectionState
+    getState: () => connectionState,
+    getInstanceId: () => instanceId,
+    acceptsCall(targetInstanceId?: string): boolean {
+      // The server names the instance whose hello it saw last; trust it over local storage.
+      if (targetInstanceId) return targetInstanceId === instanceId;
+      return !retireIfSuperseded();
+    }
   };
 }

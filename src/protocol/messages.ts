@@ -20,10 +20,25 @@ export type BridgeCapabilities = {
   drcRules?: Record<string, boolean>;
 };
 
+/** Which extension instance answered the latest bridge call. */
+export type BridgeResponder = {
+  method: string;
+  instanceId?: string;
+  extensionVersion?: string;
+  at: string;
+};
+
 export type EditorStatus = {
   connected: boolean;
   connectionState?: "disconnected" | "connecting" | "connected" | "blocked";
   extensionVersion?: string;
+  /**
+   * Id of the extension instance (one per extension load). Re-importing the extension in EasyEDA Pro can leave
+   * an older instance running on the same `sys_WebSocket` id; the id tells the instances apart.
+   */
+  instanceId?: string;
+  /** Server side: the instance that answered the latest call. */
+  lastResponder?: BridgeResponder;
   protocolVersion?: string;
   compatibility?: ProtocolCompatibility;
   capabilities?: Partial<BridgeCapabilities>;
@@ -41,6 +56,7 @@ export type BridgeHelloMessage = {
   client: "easyeda-pro-extension";
   version: string;
   protocolVersion: string;
+  instanceId?: string;
   compatibility?: ProtocolCompatibility;
   capabilities: Partial<BridgeCapabilities>;
   status?: Partial<EditorStatus>;
@@ -64,17 +80,23 @@ export type BridgeCallMessage = {
   method: string;
   params?: unknown;
   timeoutMs?: number;
+  /** Instance that should answer; other instances sharing the socket ignore the call. */
+  targetInstanceId?: string;
 };
 
 export type BridgeResultMessage = {
   kind: "result";
   requestId: string;
   result: unknown;
+  instanceId?: string;
+  extensionVersion?: string;
 };
 
 export type BridgeErrorMessage = {
   kind: "error";
   requestId: string;
+  instanceId?: string;
+  extensionVersion?: string;
   error: {
     code?: string;
     message: string;

@@ -13,6 +13,7 @@ import { createNavigationHandlers } from "./handlers/navigationHandlers.js";
 import { createPcbHandlers } from "./handlers/pcbHandlers.js";
 import { createSchematicHandlers } from "./handlers/schematicHandlers.js";
 import { log, showMessage } from "./helpers.js";
+import { createInstanceId } from "./instance.js";
 import { extensionMutations } from "./mutation/mutationManager.js";
 import { prepareBoardOutlineMutation } from "./mutation/pcbOutlineMutations.js";
 import { preparePcbComponentMutation } from "./mutation/pcbComponentMutations.js";
@@ -26,11 +27,13 @@ import { compareSchematicPcb, prepareSchematicPcbSyncMutation } from "./mutation
 import { prepareSchematicBusMutation, prepareSchematicPortMutation } from "./mutation/schematicPortBusMutations.js";
 import { prepareSchematicWireMutation } from "./mutation/schematicWireMutations.js";
 import { evaluateSpiceFeasibility, generateSpiceNetlist } from "./reporting/spiceFeasibilityReport.js";
+import { EXTENSION_VERSION } from "../../src/version.js";
 import type { EasyEdaApi, RpcHandler } from "./types.js";
 
 const getApi = (): EasyEdaApi => (typeof eda !== "undefined" ? eda : (globalThis as any).eda);
 
 const bridgeConfig = getBridgeConfig();
+const instanceId = createInstanceId();
 const drcRules = new DrcRules(getApi);
 
 const pcbHandlers = createPcbHandlers(getApi);
@@ -78,13 +81,18 @@ bridgeConnection = createBridgeConnection({
   bridgeConfig,
   onMessage: (raw) => dispatchMessage(raw),
   getCapabilities: () => detectCapabilities(getApi, () => drcRules.capabilities()),
+  instanceId,
   onConnectionChanged: () => {
     drcRules.connectionChanged();
     extensionMutations.invalidateAll();
   }
 });
 
-const dispatchMessage = createDispatcher(handlers, (msg) => bridgeConnection.send(msg));
+const dispatchMessage = createDispatcher(handlers, (msg) => bridgeConnection.send(msg), {
+  instanceId,
+  extensionVersion: EXTENSION_VERSION,
+  acceptsCall: (message) => bridgeConnection.acceptsCall(message.targetInstanceId)
+});
 
 export function activate(status?: "onStartupFinished", arg?: string): void {
   log("warn", `EasyEDA MCP Bridge activated: ${status ?? "manual"} ${arg ?? ""}`);

@@ -60,4 +60,22 @@ describe("Extension RPC Dispatcher", () => {
 
     expect(sent).toEqual([]);
   });
+  it("tags results with the answering instance and skips calls for another instance", async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const dispatch = createDispatcher({ ping: async () => "pong" }, (msg) => sent.push(msg), {
+      instanceId: "inst-a",
+      extensionVersion: "0.5.4",
+      acceptsCall: (message) => !message.targetInstanceId || message.targetInstanceId === "inst-a"
+    });
+
+    await dispatch(JSON.stringify({ kind: "call", requestId: "r1", method: "ping", targetInstanceId: "inst-b" }));
+    expect(sent).toEqual([]);
+
+    await dispatch(JSON.stringify({ kind: "call", requestId: "r2", method: "ping", targetInstanceId: "inst-a" }));
+    await dispatch(JSON.stringify({ kind: "call", requestId: "r3", method: "missing" }));
+    expect(sent).toEqual([
+      { kind: "result", requestId: "r2", result: "pong", instanceId: "inst-a", extensionVersion: "0.5.4" },
+      expect.objectContaining({ kind: "error", requestId: "r3", instanceId: "inst-a", extensionVersion: "0.5.4" })
+    ]);
+  });
 });

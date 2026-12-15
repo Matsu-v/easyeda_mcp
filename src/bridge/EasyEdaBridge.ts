@@ -21,6 +21,8 @@ type PendingCall = {
   resolve: (value: unknown) => void;
   reject: (reason: unknown) => void;
   timer: NodeJS.Timeout;
+  /** Answers from extension instances other than the current one; they are ignored. */
+  staleAnswers: Array<{ instanceId?: string; extensionVersion?: string }>;
 };
 
 export type EasyEdaBridgeOptions = {
@@ -37,6 +39,13 @@ export class EasyEdaBridge implements EditorClient {
   private socket?: WebSocket;
   private readonly pending = new Map<string, PendingCall>();
   private status: EditorStatus = createDisconnectedStatus();
+  /**
+   * Instance id from the latest hello. Re-importing the extension in EasyEDA Pro can leave an older instance
+   * running on the same socket (EasyEDA shares one `sys_WebSocket` per extension and id); only the instance that
+   * said hello last may answer calls or update the status.
+   */
+  private currentInstanceId?: string;
+  private readonly warnedStaleInstances = new Set<string>();
 
   constructor(options: EasyEdaBridgeOptions = {}) {
     const envHost = process.env.EASYEDA_MCP_WS_HOST?.trim();
@@ -104,20 +113,30 @@ export class EasyEdaBridge implements EditorClient {
       requestId,
       method,
       params,
-      timeoutMs
+      timeoutMs,
+      ...(this.currentInstanceId ? { targetInstanceId: this.currentInstanceId } : {})
     };
 
     const response = new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
+        const entry = this.pending.get(requestId);
         this.pending.delete(requestId);
-        reject(new BridgeTimeoutError(method, timeoutMs));
+        const stale = entry?.staleAnswers.at(-1);
+        reject(
+          stale
+            ? new BridgeUnavailableError(
+                `Only a stale EasyEDA Pro extension instance (version ${stale.extensionVersion ?? "unknown"}) answered "${method}"; its answer was ignored. Restart EasyEDA Pro so only the newest extension runs, then retry.`
+              )
+            : new BridgeTimeoutError(method, timeoutMs)
+        );
       }, timeoutMs);
 
       this.pending.set(requestId, {
         method,
         resolve,
         reject,
-        timer
+        timer,
+        staleAnswers: []
       });
     });
 
@@ -132,6 +151,7 @@ export class EasyEdaBridge implements EditorClient {
     }
 
     this.socket = socket;
+    this.currentInstanceId = undefined;
     this.status = {
       connected: true,
       connectionState: "connecting",
@@ -141,6 +161,10 @@ export class EasyEdaBridge implements EditorClient {
     this.logger.error("[easyeda-mcp] EasyEDA Pro extension connected");
 
     socket.on("message", (data) => {
+      if (this.socket !== socket) {
+        // A replaced socket that has not finished closing.
+        return;
+      }
       try {
         this.handleMessage(parseClientMessage(data.toString()));
       } catch (error) {
@@ -163,10 +187,17 @@ export class EasyEdaBridge implements EditorClient {
   private handleMessage(message: ClientToServerMessage): void {
     if (message.kind === "hello") {
       const compatibility = evaluateProtocolCompatibility(message.protocolVersion);
+      if (this.currentInstanceId && message.instanceId !== this.currentInstanceId) {
+        this.logger.error(
+          `[easyeda-mcp] Extension instance ${message.instanceId ?? "(no id)"} (${message.version}) replaced instance ${this.currentInstanceId} on the same socket.`
+        );
+      }
+      this.currentInstanceId = message.instanceId;
       this.status = {
         connected: true,
         connectionState: compatibility.compatible ? "connected" : "blocked",
         extensionVersion: message.version,
+        instanceId: message.instanceId,
         protocolVersion: message.protocolVersion,
         compatibility,
         capabilities: message.capabilities,
@@ -178,6 +209,10 @@ export class EasyEdaBridge implements EditorClient {
     }
 
     if (message.kind === "status") {
+      if (this.isStaleInstance(message.status.instanceId)) {
+        this.warnStaleInstance(message.status.instanceId, message.status.extensionVersion, "status update");
+        return;
+      }
       const reportedProtocolVersion = message.status.protocolVersion ?? this.status.protocolVersion;
       const compatibility = evaluateProtocolCompatibility(reportedProtocolVersion);
       this.status = {
@@ -194,9 +229,10 @@ export class EasyEdaBridge implements EditorClient {
 
     if (message.kind === "result") {
       const pending = this.pending.get(message.requestId);
-      if (!pending) {
+      if (!pending || this.ignoreStaleAnswer(pending, message)) {
         return;
       }
+      this.recordResponder(pending, message);
       clearTimeout(pending.timer);
       this.pending.delete(message.requestId);
       pending.resolve(message.result);
@@ -205,13 +241,50 @@ export class EasyEdaBridge implements EditorClient {
 
     if (message.kind === "error") {
       const pending = this.pending.get(message.requestId);
-      if (!pending) {
+      if (!pending || this.ignoreStaleAnswer(pending, message)) {
         return;
       }
+      this.recordResponder(pending, message);
       clearTimeout(pending.timer);
       this.pending.delete(message.requestId);
       pending.reject(new BridgeRpcError(message.error.message, message.error.code, message.error.details));
     }
+  }
+
+  /** True when the current instance is known and `instanceId` is a different (or missing) one. */
+  private isStaleInstance(instanceId: string | undefined): boolean {
+    return this.currentInstanceId !== undefined && instanceId !== this.currentInstanceId;
+  }
+
+  private warnStaleInstance(instanceId: string | undefined, version: string | undefined, what: string): void {
+    const key = instanceId ?? `(no id) ${version ?? ""}`;
+    if (this.warnedStaleInstances.has(key)) return;
+    this.warnedStaleInstances.add(key);
+    this.logger.error(
+      `[easyeda-mcp] Ignored ${what} from stale extension instance ${instanceId ?? "(no id)"} (version ${version ?? "unknown"}); current instance is ${this.currentInstanceId}. Restart EasyEDA Pro to stop the old instance.`
+    );
+  }
+
+  private ignoreStaleAnswer(
+    pending: PendingCall,
+    message: { instanceId?: string; extensionVersion?: string }
+  ): boolean {
+    if (!this.isStaleInstance(message.instanceId)) return false;
+    pending.staleAnswers.push({ instanceId: message.instanceId, extensionVersion: message.extensionVersion });
+    this.warnStaleInstance(message.instanceId, message.extensionVersion, `the answer to "${pending.method}"`);
+    return true;
+  }
+
+  private recordResponder(pending: PendingCall, message: { instanceId?: string; extensionVersion?: string }): void {
+    this.status = {
+      ...this.status,
+      lastResponder: {
+        method: pending.method,
+        instanceId: message.instanceId,
+        extensionVersion: message.extensionVersion,
+        at: new Date().toISOString()
+      }
+    };
   }
 
   private rejectAll(error: Error): void {
