@@ -345,4 +345,226 @@ describe("pcbTrackViaMutations", () => {
       expect(delRes.readback.deleted).toBe(true);
     });
   });
+
+  describe("official EasyEDA Pro API (pcb_PrimitiveLine / pcb_PrimitiveVia positional create)", () => {
+    function makeLine(id: string, args: unknown[]) {
+      const [net, layer, startX, startY, endX, endY, lineWidth] = args as [
+        string,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number
+      ];
+      return {
+        getState_PrimitiveId: () => id,
+        getState_Net: () => net,
+        getState_Layer: () => layer,
+        getState_StartX: () => startX,
+        getState_StartY: () => startY,
+        getState_EndX: () => endX,
+        getState_EndY: () => endY,
+        getState_LineWidth: () => lineWidth,
+        getState_PrimitiveLock: () => false
+      };
+    }
+
+    function makeVia(id: string, args: unknown[]) {
+      const [net, x, y, holeDiameter, diameter, viaType] = args as [string, number, number, number, number, number?];
+      return {
+        getState_PrimitiveId: () => id,
+        getState_Net: () => net,
+        getState_X: () => x,
+        getState_Y: () => y,
+        getState_HoleDiameter: () => holeDiameter,
+        getState_Diameter: () => diameter,
+        getState_ViaType: () => viaType ?? 0,
+        getState_PrimitiveLock: () => false
+      };
+    }
+
+    function createOfficialApi() {
+      const lines: any[] = [];
+      const vias: any[] = [];
+      return {
+        dmt_SelectControl: { getCurrentDocumentInfo: vi.fn(async () => pcbDocInfo) },
+        pcb_PrimitiveLine: {
+          getAll: vi.fn(async () => lines),
+          create: vi.fn(async (...args: unknown[]) => {
+            // Mirrors EasyEDA's check that rejected the old argument order.
+            if (typeof args[0] !== "string" || typeof args[6] !== "number" || (args[6] as number) <= 0) {
+              throw new Error(`INVALID_PARAM: line width must be > 0 (received ${String(args[6])})`);
+            }
+            const line = makeLine(`line-${lines.length + 1}`, args);
+            lines.push(line);
+            return line;
+          }),
+          modify: vi.fn(async () => true),
+          delete: vi.fn(async () => true)
+        },
+        pcb_PrimitiveVia: {
+          getAll: vi.fn(async () => vias),
+          create: vi.fn(async (...args: unknown[]) => {
+            if (
+              typeof args[0] !== "string" ||
+              typeof args[3] !== "number" ||
+              (args[4] as number) <= (args[3] as number)
+            ) {
+              throw new Error("INVALID_PARAM: diameter must be greater than holeDiameter");
+            }
+            const via = makeVia(`via-${vias.length + 1}`, args);
+            vias.push(via);
+            return via;
+          }),
+          modify: vi.fn(async () => true),
+          delete: vi.fn(async () => true)
+        },
+        // Not part of the official API: must not be preferred when pcb_PrimitiveLine exists.
+        pcb_PrimitiveTrack: { create: vi.fn(async () => undefined) }
+      };
+    }
+
+    async function prepareAndExecute(api: any, params: Record<string, unknown>) {
+      const prepared = await preparePcbTrackViaMutation(() => api, params);
+      const record = extensionMutations.get(String(prepared.mutationId));
+      const result = await executePcbTrackViaMutation(() => api, record.operation as any);
+      return { prepared, result };
+    }
+
+    it("creates a track with create(net, layer, startX, startY, endX, endY, lineWidth)", async () => {
+      const api = createOfficialApi();
+      const { prepared, result } = await prepareAndExecute(api, {
+        entity: "track",
+        action: "create",
+        net: "CGND",
+        layer: "TopLayer",
+        startX: 19302.6,
+        startY: 2100,
+        endX: 19402.6,
+        endY: 2100,
+        lineWidth: 40
+      });
+      expect(api.pcb_PrimitiveLine.create).toHaveBeenCalledWith("CGND", 1, 19302.6, 2100, 19402.6, 2100, 40);
+      expect(api.pcb_PrimitiveTrack.create).not.toHaveBeenCalled();
+      expect((prepared.preview as any).impact).toContain("width: 40 mil");
+      expect(prepared.warnings).toBeUndefined();
+      expect(result.readback).toMatchObject({ primitiveId: "line-1", method: "pcb_PrimitiveLine.create" });
+      expect(result.readback.track).toMatchObject({ net: "CGND", layer: 1, lineWidth: 40, length: 100 });
+    });
+
+    it("resolves inner layers, defaults the width to 10 mil and passes primitiveLock", async () => {
+      const api = createOfficialApi();
+      await prepareAndExecute(api, {
+        entity: "track",
+        action: "create",
+        net: "PGND",
+        layer: "Inner1",
+        startX: 0,
+        startY: 0,
+        endX: 50,
+        endY: 0,
+        properties: { primitiveLock: true }
+      });
+      expect(api.pcb_PrimitiveLine.create).toHaveBeenCalledWith("PGND", 15, 0, 0, 50, 0, 10, true);
+    });
+
+    it("warns when a track width looks like mm and rejects non-copper layers", async () => {
+      const api = createOfficialApi();
+      const prepared = await preparePcbTrackViaMutation(() => api as any, {
+        entity: "track",
+        action: "create",
+        net: "PGND",
+        startX: 0,
+        startY: 0,
+        endX: 50,
+        endY: 0,
+        lineWidth: 0.254
+      });
+      expect(prepared.warnings).toEqual([expect.stringContaining("0.254 mm would be 10 mil")]);
+      await expect(
+        preparePcbTrackViaMutation(() => api as any, {
+          entity: "track",
+          action: "create",
+          net: "PGND",
+          layer: "TopSilkscreen",
+          startX: 0,
+          startY: 0,
+          endX: 50,
+          endY: 0
+        })
+      ).rejects.toThrow(/not a copper layer/);
+    });
+
+    it("reports create_failed when EasyEDA returns no line", async () => {
+      const api = createOfficialApi();
+      api.pcb_PrimitiveLine.create.mockResolvedValueOnce(undefined as any);
+      await expect(
+        prepareAndExecute(api, {
+          entity: "track",
+          action: "create",
+          net: "VIN",
+          startX: 0,
+          startY: 0,
+          endX: 10,
+          endY: 0
+        })
+      ).rejects.toMatchObject({ code: "create_failed" });
+    });
+
+    it("creates a via with create(net, x, y, holeDiameter, diameter) and mil defaults", async () => {
+      const api = createOfficialApi();
+      const { prepared, result } = await prepareAndExecute(api, {
+        entity: "via",
+        action: "create",
+        net: "PGND",
+        x: 19350,
+        y: 2150
+      });
+      expect(api.pcb_PrimitiveVia.create).toHaveBeenCalledWith("PGND", 19350, 2150, 12, 24);
+      expect((prepared.preview as any).impact).toContain("outer: 24 mil, drill: 12 mil");
+      expect(result.readback).toMatchObject({ primitiveId: "via-1", method: "pcb_PrimitiveVia.create" });
+      expect(result.readback.via).toMatchObject({ net: "PGND", x: 19350, y: 2150, diameter: 24, holeDiameter: 12 });
+    });
+
+    it("passes explicit sizes and a stitching via type", async () => {
+      const api = createOfficialApi();
+      const { result } = await prepareAndExecute(api, {
+        entity: "via",
+        action: "create",
+        net: "PGND",
+        x: 100,
+        y: 200,
+        diameter: 20,
+        holeDiameter: 10,
+        properties: { viaType: "stitching" }
+      });
+      expect(api.pcb_PrimitiveVia.create).toHaveBeenCalledWith("PGND", 100, 200, 10, 20, 2);
+      expect(result.readback.via).toMatchObject({ viaType: 2 });
+    });
+
+    it("rejects a via whose hole is not smaller than its diameter, and unknown options", async () => {
+      const api = createOfficialApi();
+      const base = { entity: "via", action: "create", net: "PGND", x: 0, y: 0 };
+      await expect(
+        preparePcbTrackViaMutation(() => api as any, { ...base, diameter: 0.6, holeDiameter: 0.3 })
+      ).resolves.toMatchObject({ warnings: expect.arrayContaining([expect.stringContaining("not mm")]) });
+      await expect(
+        preparePcbTrackViaMutation(() => api as any, { ...base, diameter: 12, holeDiameter: 12 })
+      ).rejects.toThrow(/0 < holeDiameter < diameter/);
+      await expect(
+        preparePcbTrackViaMutation(() => api as any, { ...base, properties: { tented: true } })
+      ).rejects.toThrow(/Unsupported via create option/);
+    });
+
+    it("reports create_failed when EasyEDA returns no via", async () => {
+      const api = createOfficialApi();
+      api.pcb_PrimitiveVia.create.mockResolvedValueOnce(undefined as any);
+      await expect(
+        prepareAndExecute(api, { entity: "via", action: "create", net: "PGND", x: 0, y: 0 })
+      ).rejects.toMatchObject({
+        code: "create_failed"
+      });
+    });
+  });
 });

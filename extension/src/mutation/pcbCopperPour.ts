@@ -645,7 +645,8 @@ export function buildModifyPlan(
   return { plan, warnings };
 }
 
-function trimTrailingUndefined(args: unknown[]): unknown[] {
+/** Drops trailing `undefined` arguments so EasyEDA applies its own defaults. */
+export function trimTrailingUndefined(args: unknown[]): unknown[] {
   const out = [...args];
   while (out.length > 0 && out[out.length - 1] === undefined) out.pop();
   return out;

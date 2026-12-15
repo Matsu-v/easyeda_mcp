@@ -11,7 +11,64 @@ import {
 } from "../helpers.js";
 import { assertDocumentTargetMatch, extractDocumentIdentity } from "../identity.js";
 import { extensionMutations } from "./mutationManager.js";
+import { resolveCopperLayer, trimTrailingUndefined } from "./pcbCopperPour.js";
 import type { EasyEdaApi } from "../types.js";
+
+/**
+ * Tracks and vias use the official EasyEDA Pro API (`@jlceda/pro-api-types@0.4.33`):
+ * - `eda.pcb_PrimitiveLine.create(net, layer, startX, startY, endX, endY, lineWidth?, primitiveLock?)`
+ * - `eda.pcb_PrimitiveVia.create(net, x, y, holeDiameter, diameter, viaType?, designRuleBlindViaName?, solderMaskExpansion?, primitiveLock?)`
+ *
+ * All coordinates and sizes are native PCB canvas units (mil), Cartesian with Y up, passed through unchanged.
+ * `pcb_PrimitiveTrack` is not part of the official API; it stays only as a feature-detected legacy fallback.
+ */
+export const DEFAULT_TRACK_WIDTH_MIL = 10; // 0.254 mm
+export const DEFAULT_VIA_DIAMETER_MIL = 24; // about 0.6 mm
+export const DEFAULT_VIA_HOLE_MIL = 12; // about 0.3 mm
+export const TRACK_VIA_UNIT_NOTE =
+  "Coordinates and sizes are native PCB units (mil), Y up, passed through unchanged (1 mm = 39.37 mil).";
+
+function milHint(label: string, value: number, threshold: number): string | undefined {
+  if (value >= threshold) return undefined;
+  return `${label} ${value} is below ${threshold} mil. The bridge uses mil, not mm: ${value} mm would be ${Number((value / 0.0254).toFixed(2))} mil.`;
+}
+
+/** Maps a via type name or number onto `EPCB_PrimitiveViaType` (0 through, 1 blind/buried, 2 stitching). */
+export function resolveViaType(raw: unknown): number | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (raw === 0 || raw === 1 || raw === 2) return raw;
+  const key = String(raw)
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_-]/g, "");
+  if (["0", "via", "through", "throughhole", "normal"].includes(key)) return 0;
+  if (["1", "blind", "buried", "blindburied"].includes(key)) return 1;
+  if (["2", "stitching", "stitch", "suture"].includes(key)) return 2;
+  throw apiError(
+    "invalid_parameters",
+    `Unknown viaType '${String(raw)}'. Use 'through', 'blind' or 'stitching' (0, 1, 2).`
+  );
+}
+
+const TRACK_CREATE_OPTION_KEYS = ["primitiveLock", "locked"];
+const VIA_CREATE_OPTION_KEYS = ["viaType", "designRuleBlindViaName", "primitiveLock", "locked"];
+
+function createOptions(properties: unknown, allowed: string[], entity: string): Record<string, unknown> {
+  if (properties === undefined || properties === null) return {};
+  if (!isRecord(properties)) throw apiError("invalid_parameters", "'properties' must be an object.");
+  const unknownKeys = Object.keys(properties).filter((key) => !allowed.includes(key));
+  if (unknownKeys.length > 0) {
+    throw apiError(
+      "invalid_parameters",
+      `Unsupported ${entity} create option(s): ${unknownKeys.join(", ")}. Supported in 'properties': ${allowed.join(", ")}.`
+    );
+  }
+  const lock = properties.primitiveLock ?? properties.locked;
+  if (lock !== undefined && typeof lock !== "boolean") {
+    throw apiError("invalid_parameters", "'primitiveLock' must be a boolean.");
+  }
+  return { ...properties, ...(lock !== undefined ? { primitiveLock: lock } : {}) };
+}
 
 export interface NormalizedPcbTrack {
   primitiveId: string;
@@ -36,6 +93,7 @@ export interface NormalizedPcbVia {
   holeDiameter: number;
   startLayer?: string | number;
   endLayer?: string | number;
+  viaType?: number;
   locked?: boolean;
   raw?: Record<string, unknown>;
 }
@@ -51,6 +109,7 @@ export type PcbTrackViaOperation =
       endX: number;
       endY: number;
       lineWidth?: number;
+      primitiveLock?: boolean;
     }
   | {
       entity: "track";
@@ -81,6 +140,9 @@ export type PcbTrackViaOperation =
       holeDiameter?: number;
       startLayer?: string | number;
       endLayer?: string | number;
+      viaType?: number;
+      designRuleBlindViaName?: string | null;
+      primitiveLock?: boolean;
     }
   | {
       entity: "via";
@@ -167,6 +229,7 @@ export function normalizePcbVia(raw: unknown, includeRaw = false): NormalizedPcb
   const holeDiameter = numeric(getProp(raw, "getState_HoleDiameter", ["holeDiameter", "hole", "drill"])) ?? 0.3;
   const startLayer = getProp(raw, "getState_StartLayer", ["startLayer", "fromLayer"]);
   const endLayer = getProp(raw, "getState_EndLayer", ["endLayer", "toLayer"]);
+  const viaType = numeric(getProp(raw, "getState_ViaType", ["viaType"]));
   const locked = Boolean(getProp(raw, "getState_PrimitiveLock", ["locked", "primitiveLock"]));
 
   return {
@@ -178,6 +241,7 @@ export function normalizePcbVia(raw: unknown, includeRaw = false): NormalizedPcb
     holeDiameter,
     startLayer,
     endLayer,
+    ...(viaType !== undefined ? { viaType } : {}),
     locked,
     ...(includeRaw ? { raw: sanitize(raw) as Record<string, unknown> } : {})
   };
@@ -284,7 +348,7 @@ export async function preparePcbTrackViaMutation(
       if (!net) {
         throw apiError("missing_parameters", "Track creation requires 'net'.");
       }
-      const layer = params.layer ?? 1;
+      const layer = resolveCopperLayer(params.layer, 1);
       const startX = numeric(params.startX);
       const startY = numeric(params.startY);
       const endX = numeric(params.endX);
@@ -292,9 +356,16 @@ export async function preparePcbTrackViaMutation(
       if (startX === undefined || startY === undefined || endX === undefined || endY === undefined) {
         throw apiError("missing_parameters", "Track creation requires 'startX', 'startY', 'endX', and 'endY'.");
       }
-      const lineWidth = numeric(params.lineWidth) ?? 0.254;
+      const lineWidth = numeric(params.lineWidth) ?? DEFAULT_TRACK_WIDTH_MIL;
+      if (lineWidth <= 0) {
+        throw apiError("invalid_parameters", "Track 'lineWidth' must be greater than 0 (mil).");
+      }
+      const options = createOptions(params.properties, TRACK_CREATE_OPTION_KEYS, "track");
+      const warnings = [milHint("lineWidth", lineWidth, 2)].filter((w): w is string => Boolean(w));
 
-      const impact = `Creates PCB track on layer ${layer} (Net: ${net}, width: ${lineWidth}mm) from (${startX}, ${startY}) to (${endX}, ${endY}).`;
+      const impact =
+        `Creates PCB track on layer ${layer} (Net: ${net}, width: ${lineWidth} mil) from (${startX}, ${startY}) to (${endX}, ${endY}) mil.` +
+        (warnings.length > 0 ? ` Warning: ${warnings.join(" ")}` : "");
       const operation: PcbTrackViaOperation = {
         entity: "track",
         action: "create",
@@ -304,7 +375,8 @@ export async function preparePcbTrackViaMutation(
         startY,
         endX,
         endY,
-        lineWidth
+        lineWidth,
+        ...(typeof options.primitiveLock === "boolean" ? { primitiveLock: options.primitiveLock } : {})
       };
 
       const record = extensionMutations.prepare({
@@ -326,7 +398,9 @@ export async function preparePcbTrackViaMutation(
         action: "createTrack",
         target: record.target,
         preview: record.preview,
-        expiresAt: record.expiresAt
+        expiresAt: record.expiresAt,
+        unitNote: TRACK_VIA_UNIT_NOTE,
+        ...(warnings.length > 0 ? { warnings } : {})
       };
     }
 
@@ -335,11 +409,12 @@ export async function preparePcbTrackViaMutation(
       if (!trackId) {
         throw apiError("missing_parameters", "Track modification requires 'trackId'.");
       }
-      const properties = isRecord(params.properties) ? (params.properties as Record<string, any>) : {};
+      const properties = isRecord(params.properties) ? { ...(params.properties as Record<string, any>) } : {};
       const changedKeys = Object.keys(properties);
       if (changedKeys.length === 0) {
         throw apiError("missing_parameters", "Track modification requires non-empty 'properties' object.");
       }
+      if (properties.layer !== undefined) properties.layer = resolveCopperLayer(properties.layer);
 
       const { tracks } = await fetchPcbTracks(eda, { primitiveId: trackId, limit: 1 });
       const currentTrack = tracks[0];
@@ -390,7 +465,7 @@ export async function preparePcbTrackViaMutation(
         throw apiError("not_found", `Track with primitiveId '${trackId}' not found on active PCB.`);
       }
 
-      const impact = `Destructively deletes PCB track ${trackId} (Net: ${currentTrack.net ?? "none"}, Layer: ${currentTrack.layer}, length: ${currentTrack.length}mm).`;
+      const impact = `Destructively deletes PCB track ${trackId} (Net: ${currentTrack.net ?? "none"}, Layer: ${currentTrack.layer}, length: ${currentTrack.length} mil).`;
       const operation: PcbTrackViaOperation = {
         entity: "track",
         action: "delete",
@@ -432,12 +507,38 @@ export async function preparePcbTrackViaMutation(
       if (x === undefined || y === undefined) {
         throw apiError("missing_parameters", "Via creation requires 'x' and 'y'.");
       }
-      const diameter = numeric(params.diameter) ?? 0.6;
-      const holeDiameter = numeric(params.holeDiameter) ?? 0.3;
-      const startLayer = params.startLayer;
-      const endLayer = params.endLayer;
+      const diameter = numeric(params.diameter) ?? DEFAULT_VIA_DIAMETER_MIL;
+      const holeDiameter = numeric(params.holeDiameter) ?? DEFAULT_VIA_HOLE_MIL;
+      if (holeDiameter <= 0 || diameter <= holeDiameter) {
+        throw apiError(
+          "invalid_parameters",
+          `Via needs 0 < holeDiameter < diameter (got hole ${holeDiameter}, diameter ${diameter} mil).`
+        );
+      }
+      const options = createOptions(params.properties, VIA_CREATE_OPTION_KEYS, "via");
+      const viaType = resolveViaType(options.viaType);
+      const designRuleBlindViaName =
+        options.designRuleBlindViaName === undefined ? undefined : (options.designRuleBlindViaName as string | null);
+      if (
+        designRuleBlindViaName !== undefined &&
+        designRuleBlindViaName !== null &&
+        typeof designRuleBlindViaName !== "string"
+      ) {
+        throw apiError("invalid_parameters", "'designRuleBlindViaName' must be a string or null.");
+      }
+      const warnings = [milHint("diameter", diameter, 4), milHint("holeDiameter", holeDiameter, 2)].filter(
+        (w): w is string => Boolean(w)
+      );
+      if (params.startLayer !== undefined || params.endLayer !== undefined) {
+        warnings.push(
+          "startLayer/endLayer are not part of the EasyEDA Pro via API and were ignored; a blind/buried via needs properties.viaType 'blind' and properties.designRuleBlindViaName."
+        );
+      }
 
-      const impact = `Creates PCB via at (${x}, ${y}) (Net: ${net}, outer: ${diameter}mm, drill: ${holeDiameter}mm).`;
+      const impact =
+        `Creates PCB via at (${x}, ${y}) mil (Net: ${net}, outer: ${diameter} mil, drill: ${holeDiameter} mil` +
+        `${viaType !== undefined ? `, type: ${["through", "blind", "stitching"][viaType]}` : ""}).` +
+        (warnings.length > 0 ? ` Warning: ${warnings.join(" ")}` : "");
       const operation: PcbTrackViaOperation = {
         entity: "via",
         action: "create",
@@ -446,8 +547,9 @@ export async function preparePcbTrackViaMutation(
         y,
         diameter,
         holeDiameter,
-        startLayer,
-        endLayer
+        ...(viaType !== undefined ? { viaType } : {}),
+        ...(designRuleBlindViaName !== undefined ? { designRuleBlindViaName } : {}),
+        ...(typeof options.primitiveLock === "boolean" ? { primitiveLock: options.primitiveLock } : {})
       };
 
       const record = extensionMutations.prepare({
@@ -456,7 +558,7 @@ export async function preparePcbTrackViaMutation(
         target: currentTarget,
         operation,
         before: { exists: false },
-        requestedAfter: { net, x, y, diameter, holeDiameter, startLayer, endLayer },
+        requestedAfter: { net, x, y, diameter, holeDiameter, viaType, designRuleBlindViaName },
         changedKeys: ["net", "x", "y", "diameter", "holeDiameter"],
         scope: `via:create:net=${net}:at=(${x},${y})`,
         impact,
@@ -469,7 +571,9 @@ export async function preparePcbTrackViaMutation(
         action: "createVia",
         target: record.target,
         preview: record.preview,
-        expiresAt: record.expiresAt
+        expiresAt: record.expiresAt,
+        unitNote: TRACK_VIA_UNIT_NOTE,
+        ...(warnings.length > 0 ? { warnings } : {})
       };
     }
 
@@ -576,47 +680,46 @@ export async function executePcbTrackViaMutation(
 
   if (op.entity === "track") {
     if (op.action === "create") {
-      let createdId: string | undefined;
+      let res: unknown;
+      let method: string;
+      const layer = typeof op.layer === "number" ? op.layer : resolveCopperLayer(op.layer);
+      const lineWidth = op.lineWidth ?? DEFAULT_TRACK_WIDTH_MIL;
 
-      if (eda.pcb_PrimitiveTrack?.create) {
-        const res = await eda.pcb_PrimitiveTrack.create({
+      if (eda.pcb_PrimitiveLine?.create) {
+        // Official signature: create(net, layer, startX, startY, endX, endY, lineWidth?, primitiveLock?)
+        res = await eda.pcb_PrimitiveLine.create(
+          ...trimTrailingUndefined([op.net, layer, op.startX, op.startY, op.endX, op.endY, lineWidth, op.primitiveLock])
+        );
+        method = "pcb_PrimitiveLine.create";
+      } else if (eda.pcb_PrimitiveTrack?.create) {
+        // Legacy fallback: pcb_PrimitiveTrack is not part of the official API.
+        res = await eda.pcb_PrimitiveTrack.create({
           net: op.net,
-          layer: op.layer,
+          layer,
           startX: op.startX,
           startY: op.startY,
           endX: op.endX,
           endY: op.endY,
-          lineWidth: op.lineWidth
+          lineWidth
         });
-        createdId = stringOrUndefined(
-          getProp(res, "getState_PrimitiveId", ["primitiveId", "id", "uuid"]) ??
-            (typeof res === "string" ? res : undefined)
-        );
-      } else if (eda.pcb_PrimitiveLine?.create) {
-        const res = await eda.pcb_PrimitiveLine.create(
-          op.startX,
-          op.startY,
-          op.endX,
-          op.endY,
-          op.layer,
-          op.lineWidth,
-          op.net
-        );
-        createdId = stringOrUndefined(
-          getProp(res, "getState_PrimitiveId", ["primitiveId", "id", "uuid"]) ??
-            (typeof res === "string" ? res : undefined)
-        );
+        method = "pcb_PrimitiveTrack.create";
       } else {
-        ensureApi("pcb_PrimitiveTrack", "create", eda);
+        ensureApi("pcb_PrimitiveLine", "create", eda);
+        method = "none";
       }
+      if (res === undefined || res === null || res === false) {
+        throw apiError("create_failed", `${method} returned no primitive; EasyEDA did not create the track.`);
+      }
+      const createdId = stringOrUndefined(
+        getProp(res, "getState_PrimitiveId", ["primitiveId", "id", "uuid"]) ??
+          (typeof res === "string" ? res : undefined)
+      );
 
       // Readback verification
-      const { tracks } = await fetchPcbTracks(eda, {
-        net: op.net,
-        layer: op.layer,
-        primitiveId: createdId,
-        limit: 10
-      });
+      const { tracks } = await fetchPcbTracks(
+        eda,
+        createdId ? { primitiveId: createdId, limit: 1 } : { net: op.net, layer, limit: 10 }
+      );
 
       const matchedTrack = createdId ? tracks.find((t) => t.primitiveId === createdId) : tracks[0];
       if (!matchedTrack) {
@@ -628,18 +731,19 @@ export async function executePcbTrackViaMutation(
         readback: {
           action: "createTrack",
           primitiveId: matchedTrack.primitiveId,
+          method,
           track: matchedTrack
         }
       };
     }
 
     if (op.action === "modify") {
-      if (eda.pcb_PrimitiveTrack?.modify) {
-        await eda.pcb_PrimitiveTrack.modify(op.trackId, op.properties);
-      } else if (eda.pcb_PrimitiveLine?.modify) {
+      if (eda.pcb_PrimitiveLine?.modify) {
         await eda.pcb_PrimitiveLine.modify(op.trackId, op.properties);
+      } else if (eda.pcb_PrimitiveTrack?.modify) {
+        await eda.pcb_PrimitiveTrack.modify(op.trackId, op.properties);
       } else {
-        ensureApi("pcb_PrimitiveTrack", "modify", eda);
+        ensureApi("pcb_PrimitiveLine", "modify", eda);
       }
 
       // Readback verification
@@ -661,12 +765,12 @@ export async function executePcbTrackViaMutation(
     }
 
     if (op.action === "delete") {
-      if (eda.pcb_PrimitiveTrack?.delete) {
-        await eda.pcb_PrimitiveTrack.delete([op.trackId]);
-      } else if (eda.pcb_PrimitiveLine?.delete) {
+      if (eda.pcb_PrimitiveLine?.delete) {
         await eda.pcb_PrimitiveLine.delete([op.trackId]);
+      } else if (eda.pcb_PrimitiveTrack?.delete) {
+        await eda.pcb_PrimitiveTrack.delete([op.trackId]);
       } else {
-        ensureApi("pcb_PrimitiveTrack", "delete", eda);
+        ensureApi("pcb_PrimitiveLine", "delete", eda);
       }
 
       // Readback verification: verify it is gone
@@ -689,15 +793,26 @@ export async function executePcbTrackViaMutation(
   if (op.entity === "via") {
     if (op.action === "create") {
       ensureApi("pcb_PrimitiveVia", "create", eda);
-      const res = await eda.pcb_PrimitiveVia.create({
-        net: op.net,
-        x: op.x,
-        y: op.y,
-        diameter: op.diameter,
-        holeDiameter: op.holeDiameter,
-        startLayer: op.startLayer,
-        endLayer: op.endLayer
-      });
+      // Official signature: create(net, x, y, holeDiameter, diameter, viaType?, designRuleBlindViaName?, solderMaskExpansion?, primitiveLock?)
+      const res = await eda.pcb_PrimitiveVia.create(
+        ...trimTrailingUndefined([
+          op.net,
+          op.x,
+          op.y,
+          op.holeDiameter ?? DEFAULT_VIA_HOLE_MIL,
+          op.diameter ?? DEFAULT_VIA_DIAMETER_MIL,
+          op.viaType,
+          op.designRuleBlindViaName,
+          undefined,
+          op.primitiveLock
+        ])
+      );
+      if (res === undefined || res === null || res === false) {
+        throw apiError(
+          "create_failed",
+          "pcb_PrimitiveVia.create returned no primitive; EasyEDA did not create the via."
+        );
+      }
 
       const createdId = stringOrUndefined(
         getProp(res, "getState_PrimitiveId", ["primitiveId", "id", "uuid"]) ??
@@ -705,11 +820,10 @@ export async function executePcbTrackViaMutation(
       );
 
       // Readback verification
-      const { vias } = await fetchPcbVias(eda, {
-        net: op.net,
-        primitiveId: createdId,
-        limit: 10
-      });
+      const { vias } = await fetchPcbVias(
+        eda,
+        createdId ? { primitiveId: createdId, limit: 1 } : { net: op.net, limit: 10 }
+      );
 
       const matchedVia = createdId ? vias.find((v) => v.primitiveId === createdId) : vias[0];
       if (!matchedVia) {
@@ -721,6 +835,7 @@ export async function executePcbTrackViaMutation(
         readback: {
           action: "createVia",
           primitiveId: matchedVia.primitiveId,
+          method: "pcb_PrimitiveVia.create",
           via: matchedVia
         }
       };
