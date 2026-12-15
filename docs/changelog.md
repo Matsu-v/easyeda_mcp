@@ -4,8 +4,12 @@ All notable changes to the EasyEDA Pro MCP server and browser extension are docu
 
 For packaged `.eext` and `.mcpb` downloads and checksums, see [GitHub Releases](https://github.com/VLab-Software/easyeda_mcp/releases).
 
-## Unreleased (Extension `0.5.6`)
+## Unreleased (Extension `0.5.7`)
 
+- fix(pcb): copper pour and fill create failed on every outline with `Cannot read properties of undefined (reading 'primitiveId')`. The EasyEDA Pro 4.1.101 canvas builds a region only from a closed path, and the bridge sent the ring without its closing vertex; the canvas error is swallowed by EasyEDA's window bridge and the pro-api 0.3.99 wrapper then fails on `undefined`. Outlines are now closed on their first vertex
+- fix(pcb): copper zone outlines are sent and read back in the same frame as tracks, pads and vias, without the Y flip: the EasyEDA Pro 4.1.126 code negates Y neither for `pcb_PrimitiveLine.create` nor for polygon sources, so the flip would have mirrored every pour across the X axis (and `easyeda_get_copper_zones` reported existing zones mirrored)
+- fix(pcb): a refused copper zone create or modify now says what EasyEDA's canvas checks (active editable PCB tab, existing net, layer in the stack, closed outline with area) instead of the bare TypeError; a layer outside the board's layer stack and an outline without area are refused at prepare
+- feat(pcb): copper zone create accepts `properties.kind: "fill"` (or `"pour"`) to make a static copper fill through `pcb_PrimitiveFill.create`, same as `fillType: "fill"`
 - fix(pcb): copper `rebuild` reaches plane zones: `layer` accepts several layers, board layer names (`"GND"`) and `"planes"` (`rebuildCopperRegionsByLayer` refills plane copper on inner layers); a plane zone id is refilled through its layer (given, or found from its poured copper), and an unknown id explains which plane layers to pass. The readback reports `planePouredCount` and `includesPlanes`, and warns when the API in use skips plane copper
 - fix(pcb): a via create, modify or delete on a board with inner plane layers warns that plane copper is not refilled (DRC `Plane Zone to Via` / `Hole to Plane Zone`) and lists `planeLayers`
 - fix(pcb): track create no longer fails with `readback_failed` when EasyEDA merges the new line into collinear same-net copper or splits a track where it ends; the readback lists the covering tracks under their new ids

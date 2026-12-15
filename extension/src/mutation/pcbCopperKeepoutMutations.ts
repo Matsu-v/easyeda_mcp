@@ -15,6 +15,7 @@ import {
   CLEARANCE_NOT_APPLIED,
   COORDINATE_NOTE,
   assertNetExists,
+  assertZoneOutline,
   buildModifyPlan,
   computeBounds,
   copperLayerName,
@@ -27,6 +28,7 @@ import {
   listNativeCopperZones,
   modifyNativeZone,
   parseCreateOptions,
+  parseZoneKind,
   pointsToPolygonSource,
   readBoardCopperLayers,
   rebuildNativeCopper,
@@ -78,6 +80,8 @@ export type PcbCopperKeepoutOperation =
       pourFillMethod?: PourFillMethod;
       fillMode?: number;
       options?: CopperZoneCreateOptions;
+      /** Display label of the layer for error messages, e.g. `Inner3 (layer 17)`. */
+      layerLabel?: string;
     }
   | {
       entity: "copperZone";
@@ -709,7 +713,7 @@ async function prepareCopperZoneMutation(
 ): Promise<Record<string, unknown>> {
   if (action === "create") {
     const extra = isRecord(params.properties) ? (params.properties as Record<string, unknown>) : undefined;
-    const fillSpec = resolveZoneFill(params.fillType ?? extra?.fillType);
+    const fillSpec = resolveZoneFill(params.fillType ?? extra?.fillType, parseZoneKind(params.kind ?? extra?.kind));
     const net = stringOrUndefined(params.net);
     const points = zonePointsFromParams(params);
     if (points.length < 3) {
@@ -763,19 +767,32 @@ async function prepareCopperZoneMutation(
       throw apiError("missing_parameters", "Copper pour creation requires 'net' (an existing net name).");
     }
     const layer = resolveCopperLayer(params.layer, 1);
+    assertZoneOutline(points);
+    const boardLayers = await readBoardCopperLayers(eda);
+    if (boardLayers.length > 0 && !boardLayers.some((item) => item.id === layer)) {
+      throw apiError(
+        "invalid_parameters",
+        `${describeCopperLayer(layer)} is not in this board's layer stack, so EasyEDA would refuse the ${fillSpec.kind}. ` +
+          `Board copper layers: ${boardLayers.map((item) => describeCopperLayer(item.id, boardLayers)).join(", ")}.`
+      );
+    }
     if (net) await assertNetExists(eda, net);
     const options = parseCreateOptions(extra, fillSpec.kind);
     const warnings = clearance !== undefined ? [CLEARANCE_NOT_APPLIED] : [];
     const bounds = computeBounds(points);
     const layerName = copperLayerName(layer) ?? String(layer);
+    const layerLabel = describeCopperLayer(layer, boardLayers);
     const fillLabel = fillSpec.kind === "pour" ? (fillSpec.pourFillMethod ?? "solid") : "fill";
     const polygonSource = pointsToPolygonSource(points);
 
     const impact =
-      `${fillSpec.kind === "pour" ? "Creates a copper pour" : "Creates a static copper fill"} on ${layerName} (layer ${layer}), ` +
+      `${fillSpec.kind === "pour" ? "Creates a copper pour" : "Creates a static copper fill"} on ${layerLabel}, ` +
       `${net ? `net ${net}` : "no net"}, fill ${fillLabel}, ${points.length} vertices, ` +
       `bounds ${bounds.width} x ${bounds.height} from (${bounds.minX}, ${bounds.minY}) in native PCB units (mil)` +
       `${options.rebuild ? ", then refills this pour" : ""}.` +
+      (fillSpec.kind === "fill"
+        ? " A static fill is solid copper exactly inside the outline, with no clearance to other nets: run DRC after."
+        : "") +
       (warnings.length > 0 ? ` Note: ${warnings.join(" ")}` : "");
 
     const operation: CopperZoneOperation = {
@@ -789,7 +806,8 @@ async function prepareCopperZoneMutation(
       ...(fillSpec.pourFillMethod ? { pourFillMethod: fillSpec.pourFillMethod } : {}),
       ...(fillSpec.fillMode !== undefined ? { fillMode: fillSpec.fillMode } : {}),
       ...(clearance !== undefined ? { clearance } : {}),
-      options
+      options,
+      layerLabel
     };
 
     const record = extensionMutations.prepare({
@@ -1024,7 +1042,8 @@ async function executeCopperZoneMutation(
         points: op.points,
         pourFillMethod: op.pourFillMethod,
         fillMode: op.fillMode,
-        options: op.options ?? {}
+        options: op.options ?? {},
+        layerLabel: op.layerLabel
       });
       const rebuild =
         op.kind === "pour" && op.options?.rebuild !== false

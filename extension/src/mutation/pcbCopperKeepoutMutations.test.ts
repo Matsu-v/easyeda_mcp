@@ -358,19 +358,16 @@ describe("pcbCopperKeepoutMutations", () => {
       };
     }
 
-    // Existing GND pour on TopLayer: Cartesian rectangle (0,0)-(200,100), stored with Y negated.
-    const gndSource = [0, 0, "L", 200, 0, 200, -100, 0, -100];
+    // Existing GND pour on TopLayer: rectangle (0,0)-(200,100), stored in the track frame (no Y flip).
+    const gndSource = [0, 0, "L", 200, 0, 200, 100, 0, 100, 0, 0];
 
     function createNativeApi() {
       const state = {
-        pours: [
-          makePour("pour-gnd", "GND", 1, gndSource),
-          makePour("pour-vin", "VIN", 15, ["R", 0, -50, 40, 50, 0, 0])
-        ],
+        pours: [makePour("pour-gnd", "GND", 1, gndSource), makePour("pour-vin", "VIN", 15, ["R", 0, 0, 40, 50, 0, 0])],
         poured: [makePoured("poured-gnd", "pour-gnd", 1)],
         fills: [
-          makeFill("fill-sw", "SW1", 1, [10, -10, "L", 20, -10, 20, -20, 10, -20]),
-          makeFill("fill-silk", undefined, 3, [0, 0, "L", 1, 0, 1, -1])
+          makeFill("fill-sw", "SW1", 1, [10, 10, "L", 20, 10, 20, 20, 10, 20]),
+          makeFill("fill-silk", undefined, 3, [0, 0, "L", 1, 0, 1, 1])
         ]
       };
       let nextId = 1;
@@ -495,7 +492,7 @@ describe("pcbCopperKeepoutMutations", () => {
       expect(res.zones.map((z) => z.primitiveId)).toEqual(["pour-vin"]);
     });
 
-    it("prepares a pour with resolved layer, flipped polygon preview and a clearance warning", async () => {
+    it("prepares a pour with resolved layer, closed polygon preview and a clearance warning", async () => {
       const api = createNativeApi();
       const { res, operation } = await prepareAndGetOperation(api, {
         entity: "copperZone",
@@ -512,14 +509,16 @@ describe("pcbCopperKeepoutMutations", () => {
       expect((res.preview as any).impact).toContain("Creates a copper pour on Inner2 (layer 16)");
       expect((res.preview as any).requestedAfter.polygonSource).toEqual([
         100,
-        -200,
+        200,
         "L",
         300,
-        -200,
+        200,
         300,
-        -260,
+        260,
         100,
-        -260
+        260,
+        100,
+        200
       ]);
       expect(operation).toMatchObject({
         kind: "pour",
@@ -558,7 +557,19 @@ describe("pcbCopperKeepoutMutations", () => {
       });
       const res = await executePcbCopperKeepoutMutation(() => api as any, operation);
 
-      expect(api.pcb_MathPolygon.createPolygon).toHaveBeenCalledWith([100, -200, "L", 300, -200, 300, -260, 100, -260]);
+      expect(api.pcb_MathPolygon.createPolygon).toHaveBeenCalledWith([
+        100,
+        200,
+        "L",
+        300,
+        200,
+        300,
+        260,
+        100,
+        260,
+        100,
+        200
+      ]);
       const args = api.pcb_PrimitivePour.create.mock.calls[0] as unknown[];
       expect(args[0]).toBe("SW1");
       expect(args[1]).toBe(1);
@@ -637,6 +648,123 @@ describe("pcbCopperKeepoutMutations", () => {
       });
     });
 
+    it("explains the swallowed canvas error of pro-api 0.3.99 instead of a bare TypeError", async () => {
+      // Live repro: 12V pour on Inner3 (layer 17), 56 vertices. The canvas refused (open outline), EasyEDA's window
+      // bridge replied undefined and the API wrapper threw on `undefined.primitiveId`.
+      const api = createNativeApi();
+      (api as any).pcb_Net.getAllNetsName = vi.fn(async () => ["12V", "GND"]);
+      api.pcb_PrimitivePour.create.mockRejectedValueOnce(
+        new TypeError("Cannot read properties of undefined (reading 'primitiveId')")
+      );
+      const { operation } = await prepareAndGetOperation(api, {
+        entity: "copperZone",
+        action: "create",
+        net: "12V",
+        layer: 17,
+        points: swOutline,
+        properties: { pourName: "POUR_12V_IN3" }
+      });
+      const error = await executePcbCopperKeepoutMutation(() => api as any, operation).catch((e) => e);
+      expect(error).toMatchObject({ code: "create_failed" });
+      expect(error.message).toMatch(/canvas refused pcb_PrimitivePour\.create/);
+      expect(error.message).toMatch(/Inner3 \(layer 17\)/);
+      expect(error.message).toMatch(/net '12V'/);
+      expect(error.message).toMatch(/developer console/);
+      expect(error.details.polygonSource).toEqual([100, 200, "L", 300, 200, 300, 260, 100, 260, 100, 200]);
+    });
+
+    it("refuses a layer that is not in the board's layer stack before EasyEDA does", async () => {
+      const api = createNativeApi();
+      (api as any).pcb_Layer = {
+        getAllLayers: vi.fn(async () => [
+          { id: 1, name: "TopLayer", type: "SIGNAL", layerStatus: 1 },
+          { id: 15, name: "GND", type: "PLANE", layerStatus: 1 },
+          { id: 16, name: "Inner2", type: "SIGNAL", layerStatus: 1 },
+          { id: 17, name: "Inner3", type: "SIGNAL", layerStatus: 1 },
+          { id: 18, name: "GND2", type: "PLANE", layerStatus: 1 },
+          { id: 19, name: "Inner5", type: "SIGNAL", layerStatus: 0 },
+          { id: 2, name: "BottomLayer", type: "SIGNAL", layerStatus: 1 }
+        ])
+      };
+      const ok = await prepareAndGetOperation(api, {
+        entity: "copperZone",
+        action: "create",
+        net: "VOUT",
+        layer: 17,
+        points: swOutline
+      });
+      expect((ok.res.preview as any).impact).toContain("Creates a copper pour on Inner3 (layer 17)");
+      expect(ok.operation.layerLabel).toBe("Inner3 (layer 17)");
+
+      await expect(
+        preparePcbCopperKeepoutMutation(() => api as any, {
+          entity: "copperZone",
+          action: "create",
+          net: "VOUT",
+          layer: "Inner5",
+          points: swOutline
+        })
+      ).rejects.toThrow(/Inner5 \(layer 19\) is not in this board's layer stack.*Inner1 "GND" \(layer 15\)/);
+    });
+
+    it("rejects an outline without area at prepare", async () => {
+      const api = createNativeApi();
+      await expect(
+        preparePcbCopperKeepoutMutation(() => api as any, {
+          entity: "copperZone",
+          action: "create",
+          net: "VOUT",
+          points: [
+            { x: 0, y: 0 },
+            { x: 10, y: 0 },
+            { x: 20, y: 0 }
+          ]
+        })
+      ).rejects.toThrow(/zero area/);
+    });
+
+    it("creates a static fill with properties.kind 'fill'", async () => {
+      const api = createNativeApi();
+      const { res: prepared, operation } = await prepareAndGetOperation(api, {
+        entity: "copperZone",
+        action: "create",
+        net: "SW1",
+        layer: 1,
+        points: swOutline,
+        fillType: "solid",
+        properties: { kind: "fill" }
+      });
+      expect(operation).toMatchObject({ kind: "fill", fillMode: 0 });
+      expect((prepared.preview as any).impact).toContain("Creates a static copper fill on TopLayer (layer 1)");
+      expect((prepared.preview as any).impact).toContain("no clearance to other nets");
+      const res = await executePcbCopperKeepoutMutation(() => api as any, operation);
+      const args = api.pcb_PrimitiveFill.create.mock.calls[0] as unknown[];
+      expect(args[0]).toBe(1);
+      expect(args[2]).toBe("SW1");
+      expect(api.pcb_PrimitivePour.create).not.toHaveBeenCalled();
+      expect(res.readback).toMatchObject({ kind: "fill", method: "pcb_PrimitiveFill.create" });
+
+      await expect(
+        preparePcbCopperKeepoutMutation(() => api as any, {
+          entity: "copperZone",
+          action: "create",
+          net: "SW1",
+          points: swOutline,
+          fillType: "hatched",
+          properties: { kind: "fill" }
+        })
+      ).rejects.toThrow(/always solid/);
+      await expect(
+        preparePcbCopperKeepoutMutation(() => api as any, {
+          entity: "copperZone",
+          action: "create",
+          net: "SW1",
+          points: swOutline,
+          properties: { kind: "fill", pourName: "X" }
+        })
+      ).rejects.toThrow(/pours only/);
+    });
+
     it("creates a static fill through pcb_PrimitiveFill.create without a refill", async () => {
       const api = createNativeApi();
       const { operation } = await prepareAndGetOperation(api, {
@@ -672,7 +800,7 @@ describe("pcbCopperKeepoutMutations", () => {
       const [id, options] = api.pcb_PrimitivePour.modify.mock.calls[0];
       expect(id).toBe("pour-gnd");
       expect(options.pourFillMethod).toBe("45grid");
-      expect(options.complexPolygon.getSource()).toEqual([100, -200, "L", 300, -200, 300, -260, 100, -260]);
+      expect(options.complexPolygon.getSource()).toEqual([100, 200, "L", 300, 200, 300, 260, 100, 260, 100, 200]);
       expect(api.pcb_PrimitivePour.rebuildCopperRegions).toHaveBeenCalledWith(["pour-gnd"]);
       expect((res.readback.zone as any).points).toEqual(swOutline);
       expect((res.readback.zone as any).fillType).toBe("45grid");

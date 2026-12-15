@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
   CLEARANCE_NOT_APPLIED,
+  assertZoneOutline,
   buildModifyPlan,
+  canvasRefusal,
   copperLayerName,
   parseCreateOptions,
+  parseZoneKind,
   pointsToPolygonSource,
   polygonObjectSource,
   polygonSourceToPoints,
@@ -61,6 +64,43 @@ describe("pcbCopperPour helpers", () => {
       expect(() => resolveZoneFill("none")).toThrow(/always filled/);
       expect(() => resolveZoneFill("checkerboard")).toThrow(/Unknown fillType/);
     });
+
+    it("takes an explicit kind", () => {
+      expect(parseZoneKind(undefined)).toBeUndefined();
+      expect(parseZoneKind("fill")).toBe("fill");
+      expect(parseZoneKind("Static Fill")).toBe("fill");
+      expect(parseZoneKind("pour")).toBe("pour");
+      expect(() => parseZoneKind("plane")).toThrow(/Unknown copper zone kind/);
+      expect(resolveZoneFill(undefined, "fill")).toEqual({ kind: "fill", fillMode: 0 });
+      expect(resolveZoneFill("solid", "fill")).toEqual({ kind: "fill", fillMode: 0 });
+      expect(() => resolveZoneFill("90grid", "fill")).toThrow(/always solid/);
+      expect(resolveZoneFill("45grid", "pour")).toEqual({ kind: "pour", pourFillMethod: "45grid" });
+      expect(() => resolveZoneFill("fill", "pour")).toThrow(/conflicts with kind 'pour'/);
+    });
+  });
+
+  describe("canvas refusals", () => {
+    it("explains the hidden canvas error of pro-api 0.3.99", () => {
+      const err = canvasRefusal(
+        "pcb_PrimitivePour.create",
+        { kind: "pour", net: "12V", layer: 17, layerLabel: "Inner3 (layer 17)" },
+        new TypeError("Cannot read properties of undefined (reading 'primitiveId')")
+      ) as Error & { code: string; details: Record<string, unknown> };
+      expect(err.code).toBe("create_failed");
+      expect(err.message).toMatch(/canvas refused pcb_PrimitivePour\.create/);
+      expect(err.message).toMatch(/developer console/);
+      expect(err.message).toMatch(/net '12V'/);
+      expect(err.message).toMatch(/Inner3 \(layer 17\) is a signal or plane layer/);
+      expect(err.details.canvasMessageHidden).toBe(true);
+    });
+
+    it("passes a real EasyEDA message through", () => {
+      const err = canvasRefusal("pcb_PrimitiveFill.modify", { kind: "fill" }, new Error("INVALID_LAYER")) as Error & {
+        code: string;
+      };
+      expect(err.code).toBe("modify_failed");
+      expect(err.message).toBe("pcb_PrimitiveFill.modify failed: INVALID_LAYER");
+    });
   });
 
   describe("polygon conversion", () => {
@@ -71,32 +111,60 @@ describe("pcbCopperPour helpers", () => {
       { x: 0, y: 50 }
     ];
 
-    it("builds an L-mode source in the SVG frame (Y negated)", () => {
-      expect(pointsToPolygonSource(rect)).toEqual([0, 0, "L", 100, 0, 100, -50, 0, -50]);
+    it("builds a closed L-mode source in the track frame (no Y flip)", () => {
+      // EasyEDA Pro 4.1.101 canvas: an open "Copper Region" path makes the create return nothing.
+      expect(pointsToPolygonSource(rect)).toEqual([0, 0, "L", 100, 0, 100, 50, 0, 50, 0, 0]);
     });
 
-    it("drops a repeated closing vertex", () => {
-      expect(pointsToPolygonSource([...rect, { x: 0, y: 0 }])).toEqual([0, 0, "L", 100, 0, 100, -50, 0, -50]);
+    it("does not repeat a closing vertex that is already there", () => {
+      expect(pointsToPolygonSource([...rect, { x: 0, y: 0 }])).toEqual([0, 0, "L", 100, 0, 100, 50, 0, 50, 0, 0]);
+    });
+
+    it("keeps negative board coordinates as they are", () => {
+      const pts = [
+        { x: 17870, y: -2975 },
+        { x: 19449.6, y: -2975 },
+        { x: 19449.6, y: -2365.3 }
+      ];
+      expect(pointsToPolygonSource(pts)).toEqual([17870, -2975, "L", 19449.6, -2975, 19449.6, -2365.3, 17870, -2975]);
     });
 
     it("round-trips points through a polygon source", () => {
       expect(polygonSourceToPoints(pointsToPolygonSource(rect))).toEqual(rect);
     });
 
-    it("reads R, CIRCLE, ARC and C sources back as Cartesian points", () => {
-      expect(polygonSourceToPoints(["R", 10, -60, 40, 20, 0, 0])).toEqual([
-        { x: 10, y: 60 },
-        { x: 50, y: 60 },
+    it("reads R, CIRCLE, ARC and C sources back in the same frame", () => {
+      expect(polygonSourceToPoints(["R", 10, 40, 40, 20, 0, 0])).toEqual([
+        { x: 10, y: 40 },
         { x: 50, y: 40 },
-        { x: 10, y: 40 }
+        { x: 50, y: 60 },
+        { x: 10, y: 60 }
       ]);
       expect(polygonSourceToPoints(["CIRCLE", 0, 0, 10])).toHaveLength(16);
-      expect(polygonSourceToPoints([0, 0, "L", 10, 0, "ARC", 90, 10, -10, "C", 8, -12, 2, -12, 0, -10])).toEqual([
+      expect(polygonSourceToPoints([0, 0, "L", 10, 0, "ARC", 90, 10, 10, "C", 8, 12, 2, 12, 0, 10])).toEqual([
         { x: 0, y: 0 },
         { x: 10, y: 0 },
         { x: 10, y: 10 },
         { x: 0, y: 10 }
       ]);
+    });
+
+    it("rejects outlines without area", () => {
+      expect(() =>
+        assertZoneOutline([
+          { x: 0, y: 0 },
+          { x: 10, y: 0 },
+          { x: 20, y: 0 }
+        ])
+      ).toThrow(/zero area/);
+      expect(() =>
+        assertZoneOutline([
+          { x: 0, y: 0 },
+          { x: 10, y: 0 },
+          { x: 0, y: 0 }
+        ])
+      ).toThrow(/3 distinct vertices/);
+      expect(() => assertZoneOutline(rect)).not.toThrow();
     });
 
     it("takes the outer ring of a complex polygon and reads IPCB_Polygon objects", () => {

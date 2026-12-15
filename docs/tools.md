@@ -858,15 +858,15 @@ Returns `mutationId`, exact confirmation token `CONFIRM pcb:<action> <mutationId
 - **`keepoutId`** (`string`, _optional_): Primitive ID of keepout to modify or delete.
 - **`net`** (`string`, _optional_): Net name for copper zone creation (e.g. `"GND"`, `"VCC"`).
 - **`layer`** (`string | number`, _optional_, default: `1`): Placement layer (e.g. `1`, `"TopLayer"`, or `"AllLayers"` for keepouts). For `rebuild`: a layer id or name (`"Inner1"`, or the board's own name such as `"GND"`), a comma-separated list (`"GND, GND2"`), or `"planes"` for every inner plane layer.
-- **`points`** (`array`, _optional_): Array of boundary vertex coordinates (`[{ x, y }]`). Minimum 3 vertices. Copper zones use native PCB units (mil) with Y up, the same frame as tracks, pads and vias.
+- **`points`** (`array`, _optional_): Array of boundary vertex coordinates (`[{ x, y }]`). Minimum 3 vertices with a non-zero area. Copper zones use native PCB units (mil) in the same frame as tracks, pads and vias; the bridge sends the outline without a Y flip and closes it on its first vertex (EasyEDA refuses an open outline).
 - **`x`** (`number`, _optional_): Shortcut start X coordinate in mm for rectangular area.
 - **`y`** (`number`, _optional_): Shortcut start Y coordinate in mm for rectangular area.
 - **`width`** (`number`, _optional_): Shortcut width in mm for rectangular area.
 - **`height`** (`number`, _optional_): Shortcut height in mm for rectangular area.
 - **`clearance`** (`number`, _optional_): Accepted for compatibility but not applied to copper zones: the EasyEDA Pro API has no per-pour clearance, it comes from the DRC rule set. The preview and readback carry a warning.
-- **`fillType`** (`string`, _optional_, default: `"solid"`): Copper zone fill: `"solid"`, `"90grid"` (aliases `"grid"`, `"hatched"`), `"45grid"`, or `"fill"` for a static copper fill (`pcb_PrimitiveFill`) instead of a pour.
+- **`fillType`** (`string`, _optional_, default: `"solid"`): Copper zone fill: `"solid"`, `"90grid"` (aliases `"grid"`, `"hatched"`), `"45grid"`, or `"fill"` for a static copper fill (`pcb_PrimitiveFill`) instead of a pour. A static fill is always solid through the API and keeps no clearance to other nets.
 - **`keepoutType`** (`string`, _optional_, default: `"all"`): Keepout restriction type (`"all"`, `"track"`, `"via"`, `"copper"`).
-- **`properties`** (`object`, _optional_): Dictionary of properties to modify on existing copper zone or keepout. For copper zone `create` it carries pour options: `pourName`, `pourPriority` (0 pours first), `preserveSilos`, `lineWidth`, `primitiveLock`, and `rebuild` (default `true`: refill the new pour). For `modify` it also accepts `net`, `layer`, `points` and `fillType`.
+- **`properties`** (`object`, _optional_): Dictionary of properties to modify on existing copper zone or keepout. For copper zone `create` it carries `kind` (`"pour"`, default, or `"fill"` for a static copper fill, same as `fillType: "fill"`) and the pour options: `pourName`, `pourPriority` (0 pours first), `preserveSilos`, `lineWidth`, `primitiveLock`, and `rebuild` (default `true`: refill the new pour). A layer outside the board's layer stack is refused at prepare. When EasyEDA refuses the create, the error lists what its canvas checks; EasyEDA writes the exact reason only to its developer console. For `modify` it also accepts `net`, `layer`, `points` and `fillType`.
 - **`target`** (`object`, _optional_): Expected document target specification to assert against active canvas.
 - **`timeoutMs`** (`number`, _optional_, default: `30000`): RPC timeout in ms.
 

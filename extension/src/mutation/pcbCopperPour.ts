@@ -19,9 +19,8 @@
  * - `EPCB_PrimitivePourFillMethod`: `'solid' | '90grid' | '45grid'`. `EPCB_PrimitiveFillMode`: `SOLID = 0`, `MESH = 1`.
  * - `EPCB_LayerId`: TOP = 1, BOTTOM = 2, INNER_1..INNER_30 = 15..44.
  *
- * Coordinates: PCB canvas units are mil. Primitive positions (tracks, pads, vias) use a Cartesian frame with Y up,
- * which is what the bridge reports everywhere else. `TPCB_PolygonSourceArray` uses the SVG frame with Y down
- * (documented on the type), so Y is negated when converting between bridge points and polygon sources.
+ * Coordinates: PCB units are mil. Polygon sources are passed in the same frame as track, via and pad coordinates,
+ * without a Y flip, and closed on their first vertex (see `pointsToPolygonSource` for the code this was checked against).
  *
  * There is no clearance argument on pours: pour clearance comes from the DRC rule set.
  */
@@ -110,7 +109,8 @@ export const CLEARANCE_NOT_APPLIED =
   "clearance is not a pour property in the EasyEDA Pro API; pour clearance comes from the DRC rule set, so the value was not applied.";
 
 export const COORDINATE_NOTE =
-  "Coordinates are native PCB units (mil), Cartesian with Y up, the same frame as tracks, pads and vias.";
+  "Coordinates are native PCB units (mil) in the same frame as tracks, pads and vias. The outline is sent to EasyEDA " +
+  "without a Y flip and closed on its first vertex.";
 
 const FILL_MODE_NAMES: Record<number, string> = { 0: "solid", 1: "mesh", 2: "innerElectricalLayer" };
 
@@ -278,8 +278,53 @@ export function resolveCopperLayer(raw: unknown, fallback = 1): number {
   return id;
 }
 
-/** Maps the bridge's `fillType` onto a pour fill method or a static fill. */
-export function resolveZoneFill(fillType: unknown): ZoneFillSpec {
+/** Reads a requested zone kind: 'pour' or 'fill' (aliases 'static', 'staticFill', 'copperFill'). */
+export function parseZoneKind(raw: unknown): "pour" | "fill" | undefined {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  const key =
+    typeof raw === "string"
+      ? raw
+          .trim()
+          .toLowerCase()
+          .replace(/[\s_-]/g, "")
+      : "";
+  if (["pour", "copperpour", "copperregion"].includes(key)) return "pour";
+  if (["fill", "static", "staticfill", "copperfill", "fillregion"].includes(key)) return "fill";
+  throw apiError(
+    "invalid_parameters",
+    `Unknown copper zone kind '${String(raw)}'. Use 'pour' (refilled copper pour, keeps clearance to other nets) or 'fill' (static copper fill).`
+  );
+}
+
+/**
+ * Maps the bridge's `fillType` onto a pour fill method or a static fill. With `kind: 'fill'` the fill is a solid
+ * static fill: EasyEDA's `pcb_PrimitiveFill.create` (pro-api 0.3.99) does not pass a fill mode to the canvas.
+ */
+export function resolveZoneFill(fillType: unknown, kind?: "pour" | "fill"): ZoneFillSpec {
+  if (kind === "fill") {
+    const fillKey =
+      typeof fillType === "string"
+        ? fillType
+            .trim()
+            .toLowerCase()
+            .replace(/[\s_-]/g, "")
+        : "";
+    if (!fillKey || ["solid", "full", "fill", "static", "staticfill", "solidfill", "fillsolid"].includes(fillKey)) {
+      return { kind: "fill", fillMode: 0 };
+    }
+    throw apiError(
+      "invalid_parameters",
+      `A static fill is always solid through the API, so fillType '${String(fillType)}' cannot be used with kind 'fill'. Use a pour for a hatched area.`
+    );
+  }
+  const spec = resolveZoneFillType(fillType);
+  if (kind === "pour" && spec.kind === "fill") {
+    throw apiError("invalid_parameters", "fillType 'fill' makes a static fill; it conflicts with kind 'pour'.");
+  }
+  return spec;
+}
+
+function resolveZoneFillType(fillType: unknown): ZoneFillSpec {
   const key =
     typeof fillType === "string"
       ? fillType
@@ -307,11 +352,18 @@ export function resolveZoneFill(fillType: unknown): ZoneFillSpec {
   );
 }
 
-function flipY(y: number): number {
-  return y === 0 ? 0 : -y;
-}
-
-/** Converts Cartesian bridge points into a `TPCB_PolygonSourceArray` (SVG frame, Y down). */
+/**
+ * Converts bridge points into a closed L-mode `TPCB_PolygonSourceArray`.
+ *
+ * Frame: the points go to EasyEDA unchanged, in the same frame as track, via and pad coordinates. Checked against the
+ * EasyEDA Pro 4.1.126 code (pro-api 0.3.99, pro-pcb 4.1.101): neither the API wrapper nor the canvas negates Y for
+ * `pcb_PrimitiveLine.create` or for polygon sources, so negating Y here would mirror the zone across the X axis. (The
+ * 0.4.33 type docs describe polygon sources as an SVG frame with Y down; the running host does not do that.)
+ *
+ * Closing: the ring ends on its first vertex. The 4.1.101 canvas builds a "Copper Region"/"Fill Region" only from a
+ * closed path; an open one makes it return nothing, which the pro-api 0.3.99 wrapper reports as
+ * "Cannot read properties of undefined (reading 'primitiveId')".
+ */
 export function pointsToPolygonSource(points: Point[]): Array<string | number> {
   const ring = [...points];
   if (ring.length > 1) {
@@ -321,10 +373,36 @@ export function pointsToPolygonSource(points: Point[]): Array<string | number> {
   }
   const source: Array<string | number> = [];
   ring.forEach((p, index) => {
-    source.push(p.x, flipY(p.y));
+    source.push(p.x, p.y);
     if (index === 0) source.push("L");
   });
+  if (ring.length > 1) source.push(ring[0].x, ring[0].y);
   return source;
+}
+
+/** Signed shoelace area of a ring (positive when counter-clockwise in a Y-up frame). */
+export function polygonArea(points: Point[]): number {
+  let twice = 0;
+  for (let i = 0; i < points.length; i++) {
+    const a = points[i];
+    const b = points[(i + 1) % points.length];
+    twice += a.x * b.y - b.x * a.y;
+  }
+  return twice / 2;
+}
+
+/** Rejects outlines the EasyEDA canvas cannot turn into a region: fewer than 3 distinct vertices or zero area. */
+export function assertZoneOutline(points: Point[]): void {
+  const distinct = new Set(points.map((p) => `${p.x},${p.y}`));
+  if (distinct.size < 3) {
+    throw apiError("invalid_parameters", "A copper zone outline needs at least 3 distinct vertices.");
+  }
+  if (Math.abs(polygonArea(points)) < 1e-6) {
+    throw apiError(
+      "invalid_parameters",
+      "The copper zone outline has zero area (all vertices on one line). EasyEDA cannot build a region from it."
+    );
+  }
 }
 
 function toNumber(value: unknown): number | undefined {
@@ -333,24 +411,27 @@ function toNumber(value: unknown): number | undefined {
   return undefined;
 }
 
-/** Converts a `TPCB_PolygonSourceArray` (or a complex polygon's first ring) into Cartesian points. */
+/**
+ * Converts a `TPCB_PolygonSourceArray` (or a complex polygon's first ring) into points in the track/via frame
+ * (no Y flip, see `pointsToPolygonSource`).
+ */
 export function polygonSourceToPoints(source: unknown): Point[] {
   let tokens: unknown[] = Array.isArray(source) ? source : [];
   if (tokens.length > 0 && Array.isArray(tokens[0])) tokens = tokens[0] as unknown[];
-  const svg: Point[] = [];
+  const ring: Point[] = [];
 
   const head = typeof tokens[0] === "string" ? tokens[0].toUpperCase() : undefined;
   if (head === "R") {
     const [x, y, w, h] = tokens.slice(1, 5).map(toNumber);
     if (x !== undefined && y !== undefined && w !== undefined && h !== undefined) {
-      svg.push({ x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h });
+      ring.push({ x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h });
     }
   } else if (head === "CIRCLE") {
     const [cx, cy, r] = tokens.slice(1, 4).map(toNumber);
     if (cx !== undefined && cy !== undefined && r !== undefined) {
       for (let i = 0; i < 16; i++) {
         const a = (i / 16) * 2 * Math.PI;
-        svg.push({ x: Number((cx + r * Math.cos(a)).toFixed(4)), y: Number((cy + r * Math.sin(a)).toFixed(4)) });
+        ring.push({ x: Number((cx + r * Math.cos(a)).toFixed(4)), y: Number((cy + r * Math.sin(a)).toFixed(4)) });
       }
     }
   } else {
@@ -367,30 +448,30 @@ export function polygonSourceToPoints(source: unknown): Point[] {
         const endX = toNumber(tokens[i + 1]);
         const endY = toNumber(tokens[i + 2]);
         if (endX === undefined || endY === undefined) break;
-        svg.push({ x: endX, y: endY });
+        ring.push({ x: endX, y: endY });
         i += 3;
       } else if (mode === "C") {
         const endX = toNumber(tokens[i + 4]);
         const endY = toNumber(tokens[i + 5]);
         if (endX === undefined || endY === undefined) break;
-        svg.push({ x: endX, y: endY });
+        ring.push({ x: endX, y: endY });
         i += 6;
       } else {
         const x = toNumber(tokens[i]);
         const y = toNumber(tokens[i + 1]);
         if (x === undefined || y === undefined) break;
-        svg.push({ x, y });
+        ring.push({ x, y });
         i += 2;
       }
     }
-    if (svg.length > 1) {
-      const first = svg[0];
-      const last = svg[svg.length - 1];
-      if (first.x === last.x && first.y === last.y) svg.pop();
+    if (ring.length > 1) {
+      const first = ring[0];
+      const last = ring[ring.length - 1];
+      if (first.x === last.x && first.y === last.y) ring.pop();
     }
   }
 
-  return svg.map((p) => ({ x: p.x, y: flipY(p.y) }));
+  return ring;
 }
 
 /** Reads the source array out of an `IPCB_Polygon` / `IPCB_ComplexPolygon` or plain data. */
@@ -426,16 +507,57 @@ export async function buildPolygon(
   if (points.length < 3) {
     throw apiError("invalid_parameters", "A copper zone outline needs at least 3 vertices.");
   }
+  assertZoneOutline(points);
   const source = pointsToPolygonSource(points);
   const polygon = await eda.pcb_MathPolygon.createPolygon(source);
   if (!polygon) {
     throw apiError(
       "invalid_parameters",
-      "EasyEDA rejected the zone outline (pcb_MathPolygon.createPolygon returned nothing). Check for self-intersections or repeated vertices.",
+      "EasyEDA rejected the zone outline (pcb_MathPolygon.createPolygon returned nothing). Every vertex needs a numeric x and y.",
       { polygonSource: source }
     );
   }
   return { polygon, source };
+}
+
+/**
+ * EasyEDA's window bridge catches every error the canvas throws, logs it in the EasyEDA developer console and replies
+ * `undefined`; the pro-api 0.3.99 wrappers then fail on `undefined.primitiveId`. This turns that (or an `undefined`
+ * result) into an error that lists what the canvas checks, since the canvas reason itself never reaches the extension.
+ */
+export function canvasRefusal(
+  method: string,
+  details: {
+    kind: "pour" | "fill";
+    net?: string;
+    layer?: number;
+    layerLabel?: string;
+    vertexCount?: number;
+    polygonSource?: Array<string | number>;
+  },
+  error?: unknown
+) {
+  const code = method.endsWith(".modify") ? "modify_failed" : "create_failed";
+  const raw = error instanceof Error ? error.message : error === undefined ? undefined : String(error);
+  const hidden =
+    raw === undefined || /reading '(?:primitiveId|modelType|globalIndex)'|of (?:undefined|null)/i.test(raw);
+  if (!hidden) {
+    return apiError(code, `${method} failed: ${raw}`, { ...details });
+  }
+  const layerText = details.layerLabel ?? (details.layer !== undefined ? `layer ${details.layer}` : "the layer");
+  const checks = [
+    "the PCB is the active, editable tab in EasyEDA (not a schematic or another PCB, not read-only)",
+    details.kind === "pour" ? `net '${details.net ?? ""}' is a non-empty, existing net` : undefined,
+    `${layerText} is a ${details.kind === "pour" ? "signal or plane" : "copper"} layer in this board's layer stack`,
+    "the outline is a closed ring with a non-zero area, inside an editable (not locked) partition"
+  ].filter(Boolean);
+  return apiError(
+    code,
+    `EasyEDA's canvas refused ${method} and returned no primitive${raw ? ` (EasyEDA reported: ${raw})` : ""}. ` +
+      `This EasyEDA version does not pass the canvas reason to extensions; it is in the EasyEDA developer console ` +
+      `(Ctrl+Shift+I, Console). The canvas checks that: ${checks.join("; ")}.`,
+    { ...details, canvasMessageHidden: true }
+  );
 }
 
 function fillTypeName(kind: CopperZoneKind, value: unknown): string | undefined {
@@ -619,6 +741,7 @@ function optionalPriority(value: unknown): number | undefined {
 }
 
 const CREATE_OPTION_KEYS = [
+  "kind",
   "fillType",
   "pourName",
   "pourPriority",
@@ -783,12 +906,42 @@ export async function createNativeZone(
     pourFillMethod?: PourFillMethod;
     fillMode?: number;
     options: CopperZoneCreateOptions;
+    /** Display label of the layer for error messages, e.g. `Inner3 (layer 17)`. */
+    layerLabel?: string;
   }
 ): Promise<{ created: unknown; createdId: string; method: string; polygonSource: Array<string | number> }> {
   const { polygon, source } = await buildPolygon(eda, input.points);
   const o = input.options;
+  const method = input.kind === "pour" ? "pcb_PrimitivePour.create" : "pcb_PrimitiveFill.create";
+  const refusalDetails = {
+    kind: input.kind,
+    net: input.net,
+    layer: input.layer,
+    layerLabel: input.layerLabel,
+    vertexCount: input.points.length,
+    polygonSource: source
+  };
   let created: unknown;
-  let method: string;
+  try {
+    created = await callCreate(eda, input, polygon, o);
+  } catch (error) {
+    if (error instanceof Error && "code" in error) throw error;
+    throw canvasRefusal(method, refusalDetails, error);
+  }
+
+  const createdId = stringOrUndefined(
+    readState(created, "getState_PrimitiveId") ?? (typeof created === "string" ? created : undefined)
+  );
+  if (!created || !createdId) throw canvasRefusal(method, refusalDetails);
+  return { created, createdId, method, polygonSource: source };
+}
+
+async function callCreate(
+  eda: EasyEdaApi,
+  input: { kind: "pour" | "fill"; net?: string; layer: number; pourFillMethod?: PourFillMethod; fillMode?: number },
+  polygon: unknown,
+  o: CopperZoneCreateOptions
+): Promise<unknown> {
   if (input.kind === "pour") {
     if (!eda.pcb_PrimitivePour?.create) {
       throw apiError("api_unavailable", "EasyEDA Pro API eda.pcb_PrimitivePour.create is unavailable in this context.");
@@ -804,33 +957,20 @@ export async function createNativeZone(
       o.lineWidth,
       o.primitiveLock
     ]);
-    created = await eda.pcb_PrimitivePour.create(...args);
-    method = "pcb_PrimitivePour.create";
-  } else {
-    if (!eda.pcb_PrimitiveFill?.create) {
-      throw apiError("api_unavailable", "EasyEDA Pro API eda.pcb_PrimitiveFill.create is unavailable in this context.");
-    }
-    const args = trimTrailingUndefined([
-      input.layer,
-      polygon,
-      input.net,
-      input.fillMode ?? 0,
-      o.lineWidth,
-      o.primitiveLock
-    ]);
-    created = await eda.pcb_PrimitiveFill.create(...args);
-    method = "pcb_PrimitiveFill.create";
+    return eda.pcb_PrimitivePour.create(...args);
   }
-
-  const createdId = stringOrUndefined(
-    readState(created, "getState_PrimitiveId") ?? (typeof created === "string" ? created : undefined)
-  );
-  if (!created || !createdId) {
-    throw apiError("create_failed", `${method} returned no primitive; EasyEDA did not create the copper zone.`, {
-      polygonSource: source
-    });
+  if (!eda.pcb_PrimitiveFill?.create) {
+    throw apiError("api_unavailable", "EasyEDA Pro API eda.pcb_PrimitiveFill.create is unavailable in this context.");
   }
-  return { created, createdId, method, polygonSource: source };
+  const args = trimTrailingUndefined([
+    input.layer,
+    polygon,
+    input.net ?? "",
+    input.fillMode ?? 0,
+    o.lineWidth,
+    o.primitiveLock
+  ]);
+  return eda.pcb_PrimitiveFill.create(...args);
 }
 
 export async function modifyNativeZone(
@@ -862,15 +1002,22 @@ export async function modifyNativeZone(
     throw apiError("api_unavailable", `EasyEDA Pro API eda.${apiName}.modify is unavailable in this context.`);
   }
   if (Object.keys(options).length > 0) {
-    const result = await eda[apiName].modify(zoneId, options);
+    const refusalDetails = {
+      kind,
+      net: plan.net,
+      layer: plan.layer,
+      vertexCount: plan.points?.length,
+      polygonSource
+    };
+    let result: unknown;
+    try {
+      result = await eda[apiName].modify(zoneId, options);
+    } catch (error) {
+      if (error instanceof Error && "code" in error) throw error;
+      throw canvasRefusal(`${apiName}.modify`, refusalDetails, error);
+    }
     if (result === undefined || result === null || result === false) {
-      throw apiError(
-        "modify_failed",
-        `eda.${apiName}.modify returned no primitive; EasyEDA did not apply the change.`,
-        {
-          polygonSource
-        }
-      );
+      throw canvasRefusal(`${apiName}.modify`, refusalDetails);
     }
   }
   return { method: `${apiName}.modify`, polygonSource };
