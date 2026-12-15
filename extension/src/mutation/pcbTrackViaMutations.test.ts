@@ -1,8 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { extensionMutations } from "./mutationManager.js";
 import {
+  arcGeometry,
   executePcbTrackViaMutation,
   fetchPcbTracks,
+  findTracksCoveringSegment,
   fetchPcbVias,
   normalizePcbTrack,
   normalizePcbVia,
@@ -660,6 +662,224 @@ describe("pcbTrackViaMutations", () => {
       ).rejects.toMatchObject({
         code: "create_failed"
       });
+    });
+  });
+
+  describe("arc tracks (pcb_PrimitiveArc)", () => {
+    function makeLine(id: string, net: string, layer: number, sx: number, sy: number, ex: number, ey: number) {
+      return {
+        getState_PrimitiveId: () => id,
+        getState_Net: () => net,
+        getState_Layer: () => layer,
+        getState_LineWidth: () => 10,
+        getState_StartX: () => sx,
+        getState_StartY: () => sy,
+        getState_EndX: () => ex,
+        getState_EndY: () => ey,
+        getState_PrimitiveLock: () => false
+      };
+    }
+
+    function makeArc(id: string, net: string, layer: number, angle: number, width = 12) {
+      // Quarter circle of radius 100 around (0, 0): (100, 0) to (0, 100) for +90 degrees.
+      return {
+        getState_PrimitiveId: () => id,
+        getState_Net: () => net,
+        getState_Layer: () => layer,
+        getState_LineWidth: () => width,
+        getState_StartX: () => 100,
+        getState_StartY: () => 0,
+        getState_EndX: () => 0,
+        getState_EndY: () => 100,
+        getState_ArcAngle: () => angle,
+        getState_PrimitiveLock: () => false
+      };
+    }
+
+    function createArcApi() {
+      const state = {
+        lines: [makeLine("line-1", "12V", 1, 0, 0, 100, 0)],
+        arcs: [
+          makeArc("arc-1", "12V", 1, 90),
+          makeArc("arc-in3", "GND", 17, -90),
+          makeArc("arc-silk", "", 3, 90),
+          makeArc("arc-outline", "", 11, 180)
+        ]
+      };
+      const api = {
+        state,
+        dmt_SelectControl: { getCurrentDocumentInfo: vi.fn(async () => pcbDocInfo) },
+        pcb_PrimitiveLine: {
+          getAll: vi.fn(async () => state.lines),
+          modify: vi.fn(async () => true),
+          delete: vi.fn(async (ids: string[]) => {
+            state.lines = state.lines.filter((l) => !ids.includes(l.getState_PrimitiveId()));
+            return true;
+          })
+        },
+        pcb_PrimitiveArc: {
+          getAll: vi.fn(async () => state.arcs),
+          modify: vi.fn(async (id: string, props: Record<string, any>) => {
+            const index = state.arcs.findIndex((a) => a.getState_PrimitiveId() === id);
+            if (index < 0) return undefined;
+            state.arcs[index] = makeArc(
+              id,
+              props.net ?? "12V",
+              props.layer ?? 1,
+              props.arcAngle ?? 90,
+              props.lineWidth
+            );
+            return state.arcs[index];
+          }),
+          delete: vi.fn(async (ids: string[]) => {
+            const before = state.arcs.length;
+            state.arcs = state.arcs.filter((a) => !ids.includes(a.getState_PrimitiveId()));
+            return before - state.arcs.length === ids.length;
+          })
+        }
+      };
+      return api;
+    }
+
+    async function prepareOp(api: any, params: Record<string, unknown>) {
+      const res = await preparePcbTrackViaMutation(() => api, { entity: "track", ...params });
+      return { res, op: extensionMutations.get(String(res.mutationId)).operation as any };
+    }
+
+    it("computes arc radius and length from the chord and angle", () => {
+      expect(arcGeometry(100, 0, 0, 100, 90)).toEqual({ radius: 100, length: 157.0796 });
+      expect(arcGeometry(100, 0, -100, 0, -180)).toEqual({ radius: 100, length: 314.1593 });
+      expect(arcGeometry(0, 0, 50, 0, 0)).toEqual({ radius: 0, length: 50 });
+    });
+
+    it("lists copper arcs as tracks with shape, angle and arc length, and skips silkscreen and outline arcs", async () => {
+      const api = createArcApi();
+      const all = await fetchPcbTracks(api as any, { limit: 500 });
+      expect(all.tracks.map((t) => t.primitiveId)).toEqual(["line-1", "arc-1", "arc-in3"]);
+      expect(all.tracks[0].shape).toBeUndefined();
+      expect(all.tracks[1]).toMatchObject({
+        shape: "arc",
+        arcAngle: 90,
+        radius: 100,
+        length: 157.0796,
+        net: "12V",
+        layer: 1,
+        lineWidth: 12
+      });
+      expect((await fetchPcbTracks(api as any, { layer: 17 })).tracks.map((t) => t.primitiveId)).toEqual(["arc-in3"]);
+      expect((await fetchPcbTracks(api as any, { net: "12V" })).count).toBe(2);
+      expect((await fetchPcbTracks(api as any, { includeArcs: false })).tracks.map((t) => t.primitiveId)).toEqual([
+        "line-1"
+      ]);
+    });
+
+    it("keeps listing straight tracks when the arc API fails", async () => {
+      const api = createArcApi();
+      api.pcb_PrimitiveArc.getAll.mockRejectedValueOnce(new Error("boom"));
+      const res = await fetchPcbTracks(api as any);
+      expect(res.tracks.map((t) => t.primitiveId)).toEqual(["line-1"]);
+    });
+
+    it("deletes an arc track through pcb_PrimitiveArc.delete", async () => {
+      const api = createArcApi();
+      const { res, op } = await prepareOp(api, { action: "delete", trackId: "arc-1" });
+      expect(op).toMatchObject({ trackId: "arc-1", shape: "arc" });
+      expect((res.preview as any).impact).toContain("arc track (90°)");
+      const out = await executePcbTrackViaMutation(() => api as any, op);
+      expect(api.pcb_PrimitiveArc.delete).toHaveBeenCalledWith(["arc-1"]);
+      expect(api.pcb_PrimitiveLine.delete).not.toHaveBeenCalled();
+      expect(out.readback).toMatchObject({ deleted: true, shape: "arc", method: "pcb_PrimitiveArc.delete" });
+    });
+
+    it("explains an arc delete that EasyEDA did not carry out", async () => {
+      const api = createArcApi();
+      api.pcb_PrimitiveArc.delete.mockResolvedValueOnce(false);
+      const { op } = await prepareOp(api, { action: "delete", trackId: "arc-1" });
+      const error = await executePcbTrackViaMutation(() => api as any, op).catch((e) => e);
+      expect(error).toMatchObject({ code: "readback_failed" });
+      expect(error.message).toMatch(/arc track 'arc-1' still exists after pcb_PrimitiveArc\.delete/);
+      expect(error.message).toMatch(/reported that it deleted nothing/);
+      expect(error.message).toMatch(/not the active tab/);
+    });
+
+    it("explains a straight delete that did nothing although EasyEDA returned true", async () => {
+      const api = createArcApi();
+      api.pcb_PrimitiveLine.delete.mockResolvedValueOnce(true); // canvas deleted nothing, wrapper still says true
+      const { op } = await prepareOp(api, { action: "delete", trackId: "line-1" });
+      expect(op.shape).toBe("line");
+      const error = await executePcbTrackViaMutation(() => api as any, op).catch((e) => e);
+      expect(error).toMatchObject({ code: "readback_failed" });
+      expect(error.message).toMatch(/track 'line-1' still exists after pcb_PrimitiveLine\.delete\./);
+      expect(error.message).toMatch(/not the active tab/);
+      expect(api.pcb_PrimitiveArc.delete).not.toHaveBeenCalled();
+    });
+
+    it("deletes a straight track through pcb_PrimitiveLine.delete", async () => {
+      const api = createArcApi();
+      const { op } = await prepareOp(api, { action: "delete", trackId: "line-1" });
+      const out = await executePcbTrackViaMutation(() => api as any, op);
+      expect(api.pcb_PrimitiveLine.delete).toHaveBeenCalledWith(["line-1"]);
+      expect(out.readback).toMatchObject({ deleted: true, shape: "line", method: "pcb_PrimitiveLine.delete" });
+    });
+
+    it("modifies an arc through pcb_PrimitiveArc.modify, including its angle", async () => {
+      const api = createArcApi();
+      const { op } = await prepareOp(api, {
+        action: "modify",
+        trackId: "arc-1",
+        properties: { arcAngle: 45, lineWidth: 20 }
+      });
+      expect(op).toMatchObject({ shape: "arc", properties: { arcAngle: 45, lineWidth: 20 } });
+      const out = await executePcbTrackViaMutation(() => api as any, op);
+      expect(api.pcb_PrimitiveArc.modify).toHaveBeenCalledWith("arc-1", { arcAngle: 45, lineWidth: 20 });
+      expect(api.pcb_PrimitiveLine.modify).not.toHaveBeenCalled();
+      expect(out.readback.track).toMatchObject({ shape: "arc", arcAngle: 45, lineWidth: 20 });
+    });
+
+    it("refuses arcAngle on a straight track and out-of-range angles", async () => {
+      const api = createArcApi();
+      await expect(
+        preparePcbTrackViaMutation(() => api as any, {
+          entity: "track",
+          action: "modify",
+          trackId: "line-1",
+          properties: { arcAngle: 30 }
+        })
+      ).rejects.toThrow(/only arc tracks have 'arcAngle'/);
+      await expect(
+        preparePcbTrackViaMutation(() => api as any, {
+          entity: "track",
+          action: "modify",
+          trackId: "arc-1",
+          properties: { arcAngle: 360 }
+        })
+      ).rejects.toThrow(/0 < \|arcAngle\| < 360/);
+    });
+
+    it("reports modify_failed when EasyEDA returns no arc", async () => {
+      const api = createArcApi();
+      const { op } = await prepareOp(api, { action: "modify", trackId: "arc-1", properties: { lineWidth: 20 } });
+      api.pcb_PrimitiveArc.modify.mockResolvedValueOnce(undefined);
+      await expect(executePcbTrackViaMutation(() => api as any, op)).rejects.toMatchObject({ code: "modify_failed" });
+    });
+
+    it("never uses arcs to cover a new straight segment", () => {
+      const arcTrack = {
+        primitiveId: "a",
+        net: "12V",
+        layer: 1,
+        lineWidth: 10,
+        startX: 0,
+        startY: 0,
+        endX: 100,
+        endY: 0,
+        length: 157,
+        shape: "arc" as const,
+        arcAngle: 90
+      };
+      expect(
+        findTracksCoveringSegment([arcTrack], { net: "12V", layer: 1, startX: 0, startY: 0, endX: 100, endY: 0 })
+      ).toBeUndefined();
     });
   });
 });

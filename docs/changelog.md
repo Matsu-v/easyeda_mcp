@@ -4,7 +4,13 @@ All notable changes to the EasyEDA Pro MCP server and browser extension are docu
 
 For packaged `.eext` and `.mcpb` downloads and checksums, see [GitHub Releases](https://github.com/VLab-Software/easyeda_mcp/releases).
 
-## Unreleased (Extension `0.5.9`)
+## Unreleased (Extension `0.5.10`)
+
+### Arc tracks and track delete
+
+- fix(pcb): arc-shaped tracks were invisible to the bridge: `fetchPcbTracks` read only `pcb_PrimitiveLine`. Copper arcs from `pcb_PrimitiveArc.getAll` are now listed as tracks with `shape: "arc"`, `arcAngle`, `radius` and the length along the arc, so `easyeda_get_pcb_tracks`, net reports, routing status and net constraints include them. Arcs on silkscreen, the outline and other non-copper layers are left out
+- fix(pcb): track modify and delete go to `pcb_PrimitiveArc.modify` / `pcb_PrimitiveArc.delete` for an arc and to `pcb_PrimitiveLine` for a straight track; arc modify accepts `arcAngle` (`0 < |arcAngle| < 360`), and a straight track refuses it. New straight segments are never matched against arcs in the merge/split readback
+- fix(pcb): a track delete or modify that EasyEDA did not carry out now says why. In EasyEDA Pro 4.1.126 the API writes only to the active PCB tab and its window bridge swallows canvas errors such as an unknown id, so `pcb_PrimitiveLine.delete` returns `true` even when nothing was deleted; the readback error names the active tab, a read-only document and a stale id as the causes, and reports when `pcb_PrimitiveArc.delete` returned `false`
 
 ### Merged from community forks
 

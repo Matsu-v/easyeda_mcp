@@ -390,7 +390,7 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
     name: "easyeda_get_pcb_tracks",
     title: "Get PCB tracks",
     description:
-      "Lists and inspects copper tracks and traces on the active PCB layout with net, layer, geometry coordinates, width, and calculated length, all in mil.",
+      'Lists and inspects copper tracks and traces on the active PCB layout with net, layer, geometry coordinates, width, and calculated length, all in mil. Arc-shaped tracks are included with shape: "arc", arcAngle (degrees) and radius.',
     method: "getPcbTracks",
     inputSchema: {
       net: z.string().min(1).optional().describe("Optional filter by net name (e.g. 'GND', 'VCC')."),
@@ -452,7 +452,9 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
         properties: z
           .record(z.string(), z.unknown())
           .optional()
-          .describe("Property modifications dictionary (for track/via modification)."),
+          .describe(
+            "Property modifications dictionary (for track/via modification). Tracks: net, layer, lineWidth, startX, startY, endX, endY; arc tracks also arcAngle (degrees, 0 < |arcAngle| < 360)."
+          ),
         target: DocumentTargetSchema.optional().describe("Expected active PCB target."),
         timeoutMs: DefaultTimeoutSchema.default(30_000)
       },

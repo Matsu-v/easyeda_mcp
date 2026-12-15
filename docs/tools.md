@@ -754,7 +754,7 @@ Returns `mutationId`, exact confirmation token `CONFIRM pcb:autolayout <mutation
 
 **Scope:** PCB RPC (`readOnlyHint: true`, default timeout: `30000` ms)
 
-Lists and inspects copper tracks and traces on the active PCB layout with net, layer, geometry coordinates (`startX`, `startY`, `endX`, `endY` in mil), line width, lock state, and calculated Euclidean length.
+Lists and inspects copper tracks and traces on the active PCB layout with net, layer, geometry coordinates (`startX`, `startY`, `endX`, `endY` in mil), line width, lock state, and calculated length. Straight tracks come from `pcb_PrimitiveLine`. Arc-shaped tracks (`pcb_PrimitiveArc`, copper layers only) are listed too, with `shape: "arc"`, `arcAngle` (degrees, negative is clockwise), `radius` and the length along the arc; straight tracks have no `shape`.
 
 **Parameters:**
 - **`net`** (`string`, _optional_): Filter tracks by connected electrical net name (e.g. `"GND"`, `"VCC"`).
@@ -796,7 +796,7 @@ Coordinates, widths, lengths and diameters for the track/via tools use native PC
 **Parameters:**
 - **`entity`** (`"track" | "via"`, **required**): Entity type to mutate.
 - **`action`** (`"create" | "modify" | "delete"`, **required**): Operation to stage.
-- **`trackId`** (`string`, _optional_): Primitive ID of track to modify or delete.
+- **`trackId`** (`string`, _optional_): Primitive ID of track to modify or delete. Arc tracks (`shape: "arc"` in `easyeda_get_pcb_tracks`) are modified and deleted through `pcb_PrimitiveArc`, straight tracks through `pcb_PrimitiveLine`.
 - **`viaId`** (`string`, _optional_): Primitive ID of via to modify or delete.
 - **`net`** (`string`, _optional_): Net name for created track or via (e.g. `"GND"`, `"VCC"`).
 - **`layer`** (`string | number`, _optional_, default: `1`): Placement layer for created track.
@@ -809,9 +809,11 @@ Coordinates, widths, lengths and diameters for the track/via tools use native PC
 - **`y`** (`number`, _optional_): Center Y coordinate in mil (for via creation).
 - **`diameter`** (`number`, _optional_, default: `24`): Outer diameter in mil (for via creation).
 - **`holeDiameter`** (`number`, _optional_, default: `12`): Drill hole diameter in mil (for via creation).
-- **`properties`** (`object`, _optional_): Dictionary of properties to modify on existing track or via.
+- **`properties`** (`object`, _optional_): Dictionary of properties to modify on existing track or via. Tracks: `net`, `layer`, `lineWidth`, `startX`, `startY`, `endX`, `endY`; arc tracks also `arcAngle` (`0 < |arcAngle| < 360`).
 - **`target`** (`object`, _optional_): Expected document target specification to assert against active canvas.
 - **`timeoutMs`** (`number`, _optional_, default: `30000`): RPC timeout in ms.
+
+A confirmed delete or modify is checked by reading the board back. EasyEDA changes nothing (and `pcb_PrimitiveLine.delete` still returns `true`) when the PCB is not the active tab, the document is read-only, or the id is no longer on the board; the readback then fails with `readback_failed` and says so.
 
 ---
 

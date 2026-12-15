@@ -11,7 +11,7 @@ import {
 } from "../helpers.js";
 import { assertDocumentTargetMatch, extractDocumentIdentity } from "../identity.js";
 import { extensionMutations } from "./mutationManager.js";
-import { planeRefillAdvice, resolveCopperLayer, trimTrailingUndefined } from "./pcbCopperPour.js";
+import { isCopperLayerId, planeRefillAdvice, resolveCopperLayer, trimTrailingUndefined } from "./pcbCopperPour.js";
 import type { EasyEdaApi } from "../types.js";
 
 /**
@@ -19,12 +19,26 @@ import type { EasyEdaApi } from "../types.js";
  * - `eda.pcb_PrimitiveLine.create(net, layer, startX, startY, endX, endY, lineWidth?, primitiveLock?)`
  * - `eda.pcb_PrimitiveVia.create(net, x, y, holeDiameter, diameter, viaType?, designRuleBlindViaName?, solderMaskExpansion?, primitiveLock?)`
  *
+ * - `eda.pcb_PrimitiveArc.getAll / modify(id, { net, layer, startX, startY, endX, endY, arcAngle, lineWidth }) /
+ *   delete(ids)`: arc-shaped tracks are a separate primitive. They are listed as tracks with `shape: "arc"` (copper
+ *   layers only; arcs on silkscreen or the outline are not tracks), and modify/delete go to `pcb_PrimitiveArc`.
+ *
  * All coordinates and sizes are native PCB canvas units (mil), Cartesian with Y up, passed through unchanged.
  * `pcb_PrimitiveTrack` is not part of the official API; it stays only as a feature-detected legacy fallback.
  */
 export const DEFAULT_TRACK_WIDTH_MIL = 10; // 0.254 mm
 export const DEFAULT_VIA_DIAMETER_MIL = 24; // about 0.6 mm
 export const DEFAULT_VIA_HOLE_MIL = 12; // about 0.3 mm
+/**
+ * Why a confirmed track change can leave the board unchanged. In EasyEDA Pro 4.1.126 the API forwards a write only to
+ * the active PCB tab (else it returns null), and its window bridge swallows canvas errors such as an unknown id, so
+ * `pcb_PrimitiveLine.delete` still returns true.
+ */
+const NOT_APPLIED_HINT =
+  "EasyEDA changes nothing when the PCB is not the active tab in EasyEDA (another document, the 3D view or a dialog in front), " +
+  "when the document is read-only, or when the id is no longer on the board (deleted or re-created by EasyEDA, e.g. after a merge). " +
+  "Make the PCB tab active, list the tracks again for the current id, and prepare the change again.";
+
 /** A via read back without a returned id must sit this close (mil) to the requested centre. */
 const VIA_POSITION_TOLERANCE_MIL = 1;
 export const TRACK_VIA_UNIT_NOTE =
@@ -81,10 +95,20 @@ export interface NormalizedPcbTrack {
   startY: number;
   endX: number;
   endY: number;
+  /** Mil. For an arc, the length along the arc. */
   length: number;
   locked?: boolean;
+  /** Only on arc tracks (`pcb_PrimitiveArc`); straight tracks (`pcb_PrimitiveLine`) leave it out. */
+  shape?: "arc";
+  /** Arc angle in degrees from start to end (negative is clockwise), `0 < |arcAngle| < 360`. Arcs only. */
+  arcAngle?: number;
+  /** Mil. Arcs only. */
+  radius?: number;
   raw?: Record<string, unknown>;
 }
+
+/** Track kind behind an id: `pcb_PrimitiveLine` ("line") or `pcb_PrimitiveArc` ("arc"). */
+export type TrackShape = "line" | "arc";
 
 export interface NormalizedPcbVia {
   primitiveId: string;
@@ -117,6 +141,8 @@ export type PcbTrackViaOperation =
       entity: "track";
       action: "modify";
       trackId: string;
+      /** Absent in operations from extensions before 0.5.10: a straight line. */
+      shape?: TrackShape;
       properties: {
         net?: string;
         layer?: string | number;
@@ -125,12 +151,16 @@ export type PcbTrackViaOperation =
         startY?: number;
         endX?: number;
         endY?: number;
+        /** Arcs only. */
+        arcAngle?: number;
       };
     }
   | {
       entity: "track";
       action: "delete";
       trackId: string;
+      /** Absent in operations from extensions before 0.5.10: a straight line. */
+      shape?: TrackShape;
     }
   | {
       entity: "via";
@@ -218,6 +248,41 @@ export function normalizePcbTrack(raw: unknown, includeRaw = false): NormalizedP
   };
 }
 
+/** Radius and length (mil) of an arc from its chord and its angle in degrees. */
+export function arcGeometry(
+  startX: number,
+  startY: number,
+  endX: number,
+  endY: number,
+  arcAngle: number
+): { radius: number; length: number } {
+  const chord = Math.hypot(endX - startX, endY - startY);
+  const theta = (Math.abs(arcAngle) * Math.PI) / 180;
+  const halfSin = Math.sin(theta / 2);
+  if (!(theta > 1e-9) || Math.abs(halfSin) < 1e-12) {
+    return { radius: 0, length: Number(chord.toFixed(4)) };
+  }
+  const radius = chord / (2 * Math.abs(halfSin));
+  return { radius: Number(radius.toFixed(4)), length: Number((radius * theta).toFixed(4)) };
+}
+
+/** Normalizes an `IPCB_PrimitiveArc` into a track with `shape: "arc"`, `arcAngle`, `radius` and the arc length. */
+export function normalizePcbArcTrack(raw: unknown, includeRaw = false): NormalizedPcbTrack | null {
+  const track = normalizePcbTrack(raw, includeRaw);
+  if (!track) return null;
+  const arcAngle = numeric(getProp(raw, "getState_ArcAngle", ["arcAngle", "angle"])) ?? 0;
+  const { radius, length } = arcGeometry(track.startX, track.startY, track.endX, track.endY, arcAngle);
+  const { raw: rawRecord, ...rest } = track;
+  return {
+    ...rest,
+    length,
+    shape: "arc",
+    arcAngle,
+    radius,
+    ...(rawRecord ? { raw: rawRecord } : {})
+  };
+}
+
 export function normalizePcbVia(raw: unknown, includeRaw = false): NormalizedPcbVia | null {
   if (!raw || typeof raw !== "object") return null;
 
@@ -251,7 +316,15 @@ export function normalizePcbVia(raw: unknown, includeRaw = false): NormalizedPcb
 
 export async function fetchPcbTracks(
   eda: EasyEdaApi,
-  filters: { net?: string; layer?: string | number; primitiveId?: string; limit?: number; includeRaw?: boolean } = {}
+  filters: {
+    net?: string;
+    layer?: string | number;
+    primitiveId?: string;
+    limit?: number;
+    includeRaw?: boolean;
+    /** Also list arc tracks (`pcb_PrimitiveArc` on copper layers). Default true. */
+    includeArcs?: boolean;
+  } = {}
 ): Promise<{ total: number; count: number; tracks: NormalizedPcbTrack[] }> {
   let rawList: unknown[] = [];
   if (eda.pcb_PrimitiveTrack?.getAll) {
@@ -263,6 +336,15 @@ export async function fetchPcbTracks(
   let tracks = rawList
     .map((item) => normalizePcbTrack(item, filters.includeRaw))
     .filter((t): t is NormalizedPcbTrack => t !== null);
+
+  if (filters.includeArcs !== false && eda.pcb_PrimitiveArc?.getAll) {
+    // Arcs are also used on silkscreen, the board outline and other line layers; only copper arcs are tracks.
+    const arcs = toArray(await optionalCall(() => eda.pcb_PrimitiveArc.getAll()));
+    for (const item of arcs) {
+      const arc = normalizePcbArcTrack(item, filters.includeRaw);
+      if (arc && isCopperLayerId(numeric(arc.layer))) tracks.push(arc);
+    }
+  }
 
   const total = tracks.length;
 
@@ -423,12 +505,30 @@ export async function preparePcbTrackViaMutation(
       if (!currentTrack) {
         throw apiError("not_found", `Track with primitiveId '${trackId}' not found on active PCB.`);
       }
+      const shape: TrackShape = currentTrack.shape === "arc" ? "arc" : "line";
+      if (properties.arcAngle !== undefined) {
+        const angle = numeric(properties.arcAngle);
+        if (shape !== "arc") {
+          throw apiError(
+            "invalid_parameters",
+            `Track '${trackId}' is a straight track; only arc tracks have 'arcAngle'.`
+          );
+        }
+        if (angle === undefined || !(Math.abs(angle) > 0 && Math.abs(angle) < 360)) {
+          throw apiError(
+            "invalid_parameters",
+            "'arcAngle' must be a number of degrees with 0 < |arcAngle| < 360 (negative is clockwise)."
+          );
+        }
+        properties.arcAngle = angle;
+      }
 
-      const impact = `Modifies PCB track ${trackId} (Net: ${currentTrack.net ?? "none"}, Layer: ${currentTrack.layer}) changing fields: ${changedKeys.join(", ")}.`;
+      const impact = `Modifies PCB ${shape === "arc" ? "arc track" : "track"} ${trackId} (Net: ${currentTrack.net ?? "none"}, Layer: ${currentTrack.layer}) changing fields: ${changedKeys.join(", ")}.`;
       const operation: PcbTrackViaOperation = {
         entity: "track",
         action: "modify",
         trackId,
+        shape,
         properties
       };
 
@@ -467,11 +567,13 @@ export async function preparePcbTrackViaMutation(
         throw apiError("not_found", `Track with primitiveId '${trackId}' not found on active PCB.`);
       }
 
-      const impact = `Destructively deletes PCB track ${trackId} (Net: ${currentTrack.net ?? "none"}, Layer: ${currentTrack.layer}, length: ${currentTrack.length} mil).`;
+      const shape: TrackShape = currentTrack.shape === "arc" ? "arc" : "line";
+      const impact = `Destructively deletes PCB ${shape === "arc" ? `arc track (${currentTrack.arcAngle}°)` : "track"} ${trackId} (Net: ${currentTrack.net ?? "none"}, Layer: ${currentTrack.layer}, length: ${currentTrack.length} mil).`;
       const operation: PcbTrackViaOperation = {
         entity: "track",
         action: "delete",
-        trackId
+        trackId,
+        shape
       };
 
       const record = extensionMutations.prepare({
@@ -698,6 +800,7 @@ export function findTracksCoveringSegment(
 
   const spans: Array<{ track: NormalizedPcbTrack; from: number; to: number }> = [];
   for (const track of tracks) {
+    if (track.shape === "arc") continue; // a straight segment is never covered by arcs
     if (String(track.layer) !== String(segment.layer)) continue;
     if ((track.net ?? "").toLowerCase() !== net) continue;
     if (offLine(track.startX, track.startY) > tolerance || offLine(track.endX, track.endY) > tolerance) continue;
@@ -820,7 +923,17 @@ export async function executePcbTrackViaMutation(
     }
 
     if (op.action === "modify") {
-      if (eda.pcb_PrimitiveLine?.modify) {
+      if (op.shape === "arc") {
+        ensureApi("pcb_PrimitiveArc", "modify", eda);
+        const modified = await eda.pcb_PrimitiveArc.modify(op.trackId, op.properties);
+        if (modified === undefined || modified === null || modified === false) {
+          throw apiError(
+            "modify_failed",
+            `pcb_PrimitiveArc.modify returned no arc for '${op.trackId}': EasyEDA did not find it or refused the change.` +
+              ` ${NOT_APPLIED_HINT}`
+          );
+        }
+      } else if (eda.pcb_PrimitiveLine?.modify) {
         await eda.pcb_PrimitiveLine.modify(op.trackId, op.properties);
       } else if (eda.pcb_PrimitiveTrack?.modify) {
         await eda.pcb_PrimitiveTrack.modify(op.trackId, op.properties);
@@ -847,18 +960,35 @@ export async function executePcbTrackViaMutation(
     }
 
     if (op.action === "delete") {
-      if (eda.pcb_PrimitiveLine?.delete) {
-        await eda.pcb_PrimitiveLine.delete([op.trackId]);
+      const shape: TrackShape = op.shape ?? "line";
+      let method: string;
+      let reported: unknown;
+      if (shape === "arc") {
+        ensureApi("pcb_PrimitiveArc", "delete", eda);
+        // Returns true only when EasyEDA deleted every id it was given.
+        reported = await eda.pcb_PrimitiveArc.delete([op.trackId]);
+        method = "pcb_PrimitiveArc.delete";
+      } else if (eda.pcb_PrimitiveLine?.delete) {
+        // Returns true even when the canvas deleted nothing (pro-api 0.3.99), so only the readback decides.
+        reported = await eda.pcb_PrimitiveLine.delete([op.trackId]);
+        method = "pcb_PrimitiveLine.delete";
       } else if (eda.pcb_PrimitiveTrack?.delete) {
-        await eda.pcb_PrimitiveTrack.delete([op.trackId]);
+        reported = await eda.pcb_PrimitiveTrack.delete([op.trackId]);
+        method = "pcb_PrimitiveTrack.delete";
       } else {
         ensureApi("pcb_PrimitiveLine", "delete", eda);
+        method = "none";
       }
 
       // Readback verification: verify it is gone
       const { tracks } = await fetchPcbTracks(eda, { primitiveId: op.trackId, limit: 1 });
       if (tracks.length > 0) {
-        throw apiError("readback_failed", `PCB track '${op.trackId}' still exists after delete operation.`);
+        throw apiError(
+          "readback_failed",
+          `PCB ${shape === "arc" ? "arc track" : "track"} '${op.trackId}' still exists after ${method}` +
+            `${reported === false ? " (EasyEDA reported that it deleted nothing)" : ""}. ${NOT_APPLIED_HINT}`,
+          { method, shape, reported }
+        );
       }
 
       return {
@@ -866,6 +996,8 @@ export async function executePcbTrackViaMutation(
         readback: {
           action: "deleteTrack",
           primitiveId: op.trackId,
+          shape,
+          method,
           deleted: true
         }
       };
