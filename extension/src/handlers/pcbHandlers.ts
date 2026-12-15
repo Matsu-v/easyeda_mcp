@@ -435,8 +435,8 @@ export function createPcbHandlers(api: () => EasyEdaApi): Record<string, RpcHand
           }
         : undefined,
       notes: [
-        "Violation coordinates are in mil (EasyEDA PCB API units); distances parsed from DRC text keep the unit shown (evidence.unit).",
-        "objects[].id is the EasyEDA primitive id (e.g. e6981), or designator_pin for pads (e.g. TP2_1)."
+        "Violation coordinates are in mil, the unit of the other PCB tools (EasyEDA's 10-mil DRC positions are multiplied by 10); distances parsed from DRC text keep the unit shown (evidence.unit).",
+        "objects[].id is the id shown in the DRC panel: a primitive id (e.g. e6981) or designator_pin for pads (e.g. TP2_1); objects[].primitiveId is the EasyEDA primitive id when the record lists it."
       ],
       warnings: [...runWarnings, ...filterWarnings],
       rawResult: previewDrcRaw(rawResult)

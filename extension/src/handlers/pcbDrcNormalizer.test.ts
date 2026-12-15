@@ -308,6 +308,29 @@ describe("pcbDrcNormalizer", () => {
       expect(v.evidence).toMatchObject({ actual: 0, expected: 6.93 });
     });
 
+    it("reads verbose check() records: obj1 {typeName, suffix}, objs and 10-mil positions", () => {
+      // Shape seen on the live board (15 Dec): a Connection Error leaf from check(true, false, true).
+      const v = normalizeDrcViolation(
+        {
+          obj1: { typeName: "SMD Pad", suffix: "(CGND): TP2_1" },
+          objs: ["0329b09b31cc51d0e6"],
+          pos: { x: 2075.0845, y: -372.51 },
+          errData: { position: { x: 2075.0845, y: -372.51 } }
+        },
+        0,
+        { group: ["Connection Error", "CGND", "Common"] }
+      );
+      expect(v.objects).toEqual([{ kind: "SMD Pad", net: "CGND", id: "TP2_1", primitiveId: "0329b09b31cc51d0e6" }]);
+      expect(v.primitiveIds).toEqual(["0329b09b31cc51d0e6"]);
+      expect(v.nets).toContain("CGND");
+      expect(v.coordinates).toEqual({ x: 20750.845, y: -3725.1 });
+      expect(v.category).toBe("Connection");
+      expect(v.message).toContain("SMD Pad (CGND): TP2_1");
+
+      const fromErrData = normalizeDrcViolation({ errData: { position: { x: 10, y: -2.5 } } }, 1);
+      expect(fromErrData.coordinates).toEqual({ x: 100, y: -25 });
+    });
+
     it("names layers from EPCB_LayerId when board names are unknown", () => {
       const v = normalizeDrcViolation(
         { errorType: "Hole to Track", layerIds: [1, 16], obj1: "e1", obj1Type: "Track", explanation: "" },

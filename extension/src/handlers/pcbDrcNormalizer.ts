@@ -15,6 +15,8 @@ export interface DrcObjectRef {
   kind: string;
   net?: string;
   id?: string;
+  /** EasyEDA primitive id, when the record lists one per object (`objs`). */
+  primitiveId?: string;
 }
 
 export interface NormalizedDrcViolation {
@@ -151,10 +153,21 @@ export function extractViolationCoordinates(
   rec: Record<string, unknown>,
   message: string
 ): { x?: number; y?: number; x2?: number; y2?: number } | undefined {
-  // IPCB_DrcViolation carries `position: { x, y }` in mil.
+  // IPCB_DrcViolation carries `position: { x, y }` in mil. Verbose check() records carry `pos` and
+  // `errData.position` in EasyEDA's internal 10-mil unit (live board: pad at 20750.8 mil reported 2075.0845).
   const position = isRecord(rec.position) ? (rec.position as Record<string, unknown>) : {};
-  const directX = numeric(rec.x ?? rec.coordX ?? rec.x1 ?? position.x);
-  const directY = numeric(rec.y ?? rec.coordY ?? rec.y1 ?? position.y);
+  const errData = isRecord(rec.errData) ? (rec.errData as Record<string, unknown>) : {};
+  const internal = isRecord(rec.pos)
+    ? (rec.pos as Record<string, unknown>)
+    : isRecord(errData.position)
+      ? (errData.position as Record<string, unknown>)
+      : {};
+  const fromInternal = (value: unknown): number | undefined => {
+    const n = numeric(value);
+    return n === undefined ? undefined : Number((n * 10).toFixed(3));
+  };
+  const directX = numeric(rec.x ?? rec.coordX ?? rec.x1 ?? position.x) ?? fromInternal(internal.x);
+  const directY = numeric(rec.y ?? rec.coordY ?? rec.y1 ?? position.y) ?? fromInternal(internal.y);
   const directX2 = numeric(rec.x2);
   const directY2 = numeric(rec.y2);
 
@@ -215,7 +228,7 @@ export function extractViolationNets(rec: Record<string, unknown>, message: stri
 export function extractViolationPrimitiveIds(rec: Record<string, unknown>, message: string): string[] {
   const ids = new Set<string>();
 
-  const rawIds = rec.primitiveIds ?? rec.primitiveId ?? rec.items ?? rec.objects ?? rec.ids;
+  const rawIds = rec.primitiveIds ?? rec.primitiveId ?? rec.items ?? rec.objects ?? rec.ids ?? rec.objs;
   if (Array.isArray(rawIds)) {
     for (const item of rawIds) {
       const s = stringOrUndefined(item);
@@ -358,6 +371,7 @@ function buildDrcViolation(
     if (object.net) nets.add(object.net);
     // `SMD Pad (CGND): TP2_1` names a pad as designator_pin, which is not a primitive id.
     if (object.id && !(/pad/i.test(object.kind) && object.id.includes("_"))) primitiveIds.add(object.id);
+    if (object.primitiveId) primitiveIds.add(object.primitiveId);
   }
 
   const id =
@@ -468,14 +482,23 @@ function cleanDrcLabel(label: unknown): string | undefined {
   return cleaned || undefined;
 }
 
-/** Objects from IPCB_DrcViolation fields `obj1`/`obj1Type`/`obj2`/`obj2Type`. */
+/**
+ * Objects from `obj1`/`obj2`: strings with `obj1Type`/`obj2Type` (IPCB_DrcViolation), or records
+ * `{ typeName: "SMD Pad", suffix: "(CGND): TP2_1" }` (verbose check() tree). `objs` lists primitive ids.
+ */
 function recordDrcObjects(rec: Record<string, unknown>): DrcObjectRef[] {
   const objects: DrcObjectRef[] = [];
   for (const [idKey, typeKey] of [
     ["obj1", "obj1Type"],
     ["obj2", "obj2Type"]
   ] as const) {
-    const rawId = stringOrUndefined(rec[idKey]);
+    const value = rec[idKey];
+    if (isRecord(value)) {
+      const described = describedDrcObject(value as Record<string, unknown>);
+      if (described) objects.push(described);
+      continue;
+    }
+    const rawId = stringOrUndefined(value);
     const kind = stringOrUndefined(rec[typeKey]);
     if (!rawId && !kind) continue;
     const parsed = rawId ? parseDrcObjects(rawId) : [];
@@ -487,7 +510,30 @@ function recordDrcObjects(rec: Record<string, unknown>): DrcObjectRef[] {
     if (rawId) object.id = rawId;
     objects.push(object);
   }
+  const primitiveIds = Array.isArray(rec.objs)
+    ? (rec.objs as unknown[]).map(stringOrUndefined).filter((id): id is string => Boolean(id))
+    : [];
+  if (primitiveIds.length && primitiveIds.length === objects.length) {
+    objects.forEach((object, i) => {
+      object.primitiveId = primitiveIds[i];
+    });
+  }
   return objects;
+}
+
+/** `{ typeName: "SMD Pad", suffix: "(CGND): TP2_1" }` → `{ kind: "SMD Pad", net: "CGND", id: "TP2_1" }`. */
+function describedDrcObject(value: Record<string, unknown>): DrcObjectRef | undefined {
+  const kind = pickString(value, ["typeName", "type", "kind", "name"])?.trim();
+  const suffix = pickString(value, ["suffix", "text", "label"])?.trim();
+  if (!kind && !suffix) return undefined;
+  if (suffix) {
+    const [parsed] = parseDrcObjects(`${kind ?? "Object"} ${suffix}`);
+    if (parsed) return parsed;
+  }
+  const object: DrcObjectRef = { kind: kind ?? "Object" };
+  const id = suffix?.replace(/^[:：]\s*/, "");
+  if (id) object.id = id;
+  return object;
 }
 
 /** Record objects first; text objects add missing nets (matched by id) or are appended when new. */
