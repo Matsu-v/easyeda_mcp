@@ -26,8 +26,18 @@ describe("EasyEDA API contract regressions", () => {
   });
 
   it("does not report successful navigation when the SDK returns false", async () => {
+    // zoomToRegion is used on schematic tabs only: on a PCB tab EasyEDA 4.1.101 fits the whole design with it.
     await expect(
-      zoomToRegion(() => ({ dmt_EditorControl: { zoomToRegion: async () => false } }), 0, 100, 100, 0)
+      zoomToRegion(
+        () => ({
+          dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ documentType: 1 }) },
+          dmt_EditorControl: { zoomToRegion: async () => false }
+        }),
+        0,
+        100,
+        100,
+        0
+      )
     ).rejects.toMatchObject({ code: "navigation_failed" });
   });
   it("reads SDK prototype getters, filters by side, and preserves pad access", async () => {

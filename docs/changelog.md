@@ -4,7 +4,7 @@ All notable changes to the EasyEDA Pro MCP server and browser extension are docu
 
 For packaged `.eext` and `.mcpb` downloads and checksums, see [GitHub Releases](https://github.com/VLab-Software/easyeda_mcp/releases).
 
-## Unreleased (Extension `0.5.8`)
+## Unreleased (Extension `0.5.9`)
 
 ### Merged from community forks
 
@@ -22,6 +22,11 @@ Thanks to [CDO-Robotics](https://github.com/CDO-Robotics/easyeda_mcp) (branch `f
 - fix(pcb): a via create that returns no id is matched by position, and a copper zone or keepout create without an id is no longer "verified" against an existing primitive
 - fix(extension) (H1M4W4R1): save goes through the active document's own API and a failed save is reported; file export sends only real File/Blob data and exports real project archives; navigation uses the schematic APIs on schematic canvases and reports native failures; the dispatcher refuses inherited handler names and non-object params; component lists read SDK getters; the legacy net-name API fallback works; missing schematic pin data is not reported as zero pins
 - not taken from H1M4W4R1: their track/via, DRC and copper pour changes (this branch's live-verified versions are kept, including the 0.5.7 pour create and plane refill), strict property verification after track/via modify, rejecting via `startLayer`/`endLayer` (this branch accepts them with a warning), and the README badge removal. From CDO-Robotics only `fix/bridge-port-in-use` is taken (its two code commits and its troubleshooting note), not the upstream HEA-skills docs it was based on, nor the rebranding commit
+
+### Navigation
+
+- fix(navigation): `easyeda_navigate_region` in region mode now zooms so the rectangle fills the view (90 % of the limiting side) instead of only re-centering. In EasyEDA Pro 4.1.126, `pcb_Document.navigateToRegion` only pans (and draws a 3 s indicator box), and `dmt_EditorControl.zoomToRegion` on a PCB tab fits the whole design because the PCB `adaptAll` handler ignores the box. On PCB and footprint tabs the bridge now fits the camera through `dmt_EditorControl.zoomTo(x, y, scaleRatio, tabId)`: one call at a known scale reads the view size, a second applies the fitting scale. Coordinates are mil in the track frame, and left/right and top/bottom may come in any order. The result has `zoomed` and a `zoom` block with `method`, `scaleRatio` (raw camera scale: screen pixels per 10 mil), `pixelsPerMil`, `fillRatio` and the visible `viewport` in mil. Schematic tabs use `zoomToRegion`; without `zoomTo`, the bridge falls back to a pan with `zoomed: false` and a warning. `easyeda_navigate_component` zooms to the component's box the same way
+- fix(navigation): merging the zoom fix with H1M4W4R1's navigation changes keeps the PCB camera fit (their `zoomToRegion`-first order shows the whole board on EasyEDA 4.1.101) and takes their document-type handling: on a schematic tab a `false` from `dmt_EditorControl.zoomToRegion` throws `navigation_failed`, and the pan-only fallback uses `sch_Document.navigateToRegion` instead of the PCB one
 
 ### Copper pours, tracks, vias, DRC and stale instances (extension `0.5.2` to `0.5.7`)
 
