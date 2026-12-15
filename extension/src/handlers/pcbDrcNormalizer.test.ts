@@ -6,7 +6,10 @@ import {
   extractViolationNets,
   extractViolationPrimitiveIds,
   filterAndLimitViolations,
+  flattenDrcTree,
   normalizeDrcViolation,
+  parseDrcObjects,
+  parseDrcPanelText,
   summarizeDrcViolations
 } from "./pcbDrcNormalizer.js";
 
@@ -205,6 +208,133 @@ describe("pcbDrcNormalizer", () => {
       expect(violation.nets).toEqual(["SIG_A"]);
       expect(violation.coordinates).toEqual({ x: 100, y: 200 });
       expect(violation.evidence?.difference).toBe(-0.1);
+    });
+  });
+
+  describe("EasyEDA verbose DRC records", () => {
+    const CLEARANCE =
+      "Clearance Error, Hole to Track, copperThickness1oz, Track (3V3): e6981, Hole (CGND): e1906, PWR, distance 0mm, should be >= 0.176mm";
+    const CONNECTION = "Connection Error, SMD Pad (CGND): TP2_1 is disconnected";
+
+    it("parses objects as kind, net and id", () => {
+      expect(parseDrcObjects(CLEARANCE)).toEqual([
+        { kind: "Track", net: "3V3", id: "e6981" },
+        { kind: "Hole", net: "CGND", id: "e1906" }
+      ]);
+      expect(parseDrcObjects(CONNECTION)).toEqual([{ kind: "SMD Pad", net: "CGND", id: "TP2_1" }]);
+      expect(parseDrcObjects("Via (): e12")).toEqual([{ kind: "Via", id: "e12" }]);
+    });
+
+    it("splits DRC panel text into header levels, objects and layer", () => {
+      const parsed = parseDrcPanelText(CLEARANCE);
+      expect(parsed.header).toEqual(["Clearance Error", "Hole to Track", "copperThickness1oz"]);
+      expect(parsed.objects).toHaveLength(2);
+      expect(parsed.layer).toBe("PWR");
+      expect(parseDrcPanelText(CONNECTION).layer).toBeUndefined();
+    });
+
+    it("normalizes a clearance panel string into rule, category, objects, layer and evidence", () => {
+      const v = normalizeDrcViolation(CLEARANCE, 0);
+      expect(v.rule).toBe("Hole to Track");
+      expect(v.category).toBe("Clearance");
+      expect(v.errorType).toBe("Clearance Error");
+      expect(v.ruleName).toBe("copperThickness1oz");
+      expect(v.layer).toBe("PWR");
+      expect(v.message).toBe(CLEARANCE);
+      expect(v.severity).toBe("error");
+      expect(v.objects).toEqual([
+        { kind: "Track", net: "3V3", id: "e6981" },
+        { kind: "Hole", net: "CGND", id: "e1906" }
+      ]);
+      expect(v.nets).toEqual(["3V3", "CGND"]);
+      expect(v.primitiveIds).toEqual(["e6981", "e1906"]);
+      expect(v.evidence).toMatchObject({ actual: 0, expected: 0.176, unit: "mm", difference: -0.176 });
+    });
+
+    it("normalizes a connection error and keeps pad references out of primitiveIds", () => {
+      const v = normalizeDrcViolation(CONNECTION, 3);
+      expect(v.id).toBe("violation-4");
+      expect(v.rule).toBe("Connection");
+      expect(v.category).toBe("Connection");
+      expect(v.objects).toEqual([{ kind: "SMD Pad", net: "CGND", id: "TP2_1" }]);
+      expect(v.nets).toEqual(["CGND"]);
+      expect(v.primitiveIds).toEqual([]);
+    });
+
+    it("prefixes the tree group path to a leaf string", () => {
+      const v = normalizeDrcViolation(
+        "Track (3V3): e6981, Hole (CGND): e1906, PWR, distance 0mm, should be >= 0.176mm",
+        0,
+        {
+          group: ["Clearance Error (1)", "Hole to Track", "copperThickness1oz"]
+        }
+      );
+      expect(v.message).toBe(CLEARANCE);
+      expect(v.group).toEqual(["Clearance Error", "Hole to Track", "copperThickness1oz"]);
+      expect(v.rule).toBe("Hole to Track");
+      expect(v.category).toBe("Clearance");
+      expect(v.layer).toBe("PWR");
+    });
+
+    it("normalizes an IPCB_DrcViolation record", () => {
+      const v = normalizeDrcViolation(
+        {
+          ruleName: "copperThickness1oz",
+          errorType: "Clearance Error",
+          layerIds: [15],
+          position: { x: 1200, y: -340 },
+          obj1: "e6981",
+          obj1Type: "Track",
+          obj2: "e1906",
+          obj2Type: "Hole",
+          explanation: "Track (3V3): e6981, Hole (CGND): e1906, distance 0mm, should be >= 0.176mm",
+          minDistance: 6.93,
+          clearance: 0,
+          globalIndex: "drc-17"
+        },
+        0,
+        { layerNames: new Map([[15, "PWR"]]) }
+      );
+      expect(v.id).toBe("drc-17");
+      expect(v.rule).toBe("copperThickness1oz");
+      expect(v.category).toBe("Clearance");
+      expect(v.layer).toBe("PWR");
+      expect(v.layerIds).toEqual([15]);
+      expect(v.coordinates).toEqual({ x: 1200, y: -340 });
+      expect(v.objects).toEqual([
+        { kind: "Track", id: "e6981", net: "3V3" },
+        { kind: "Hole", id: "e1906", net: "CGND" }
+      ]);
+      expect(v.evidence).toMatchObject({ actual: 0, expected: 6.93 });
+    });
+
+    it("names layers from EPCB_LayerId when board names are unknown", () => {
+      const v = normalizeDrcViolation(
+        { errorType: "Hole to Track", layerIds: [1, 16], obj1: "e1", obj1Type: "Track", explanation: "" },
+        0
+      );
+      expect(v.layer).toBe("TopLayer, Inner2");
+      expect(v.rule).toBe("Hole to Track");
+      expect(v.message).toContain("Track (): e1");
+    });
+
+    it("flattens a grouped verbose tree into leaves with their group path", () => {
+      const leaves = flattenDrcTree([
+        {
+          name: "Connection Error (2)",
+          children: ["SMD Pad (CGND): TP2_1 is disconnected", "SMD Pad (CGND): TP2_2 is disconnected"]
+        },
+        {
+          title: "Clearance Error",
+          list: [{ name: "Hole to Track", children: [{ name: "copperThickness1oz", children: [{ text: "x" }] }] }]
+        },
+        { ruleName: "r", errorType: "e", obj1: "e5", children: [] }
+      ]);
+      expect(leaves).toHaveLength(4);
+      expect(leaves[0]).toEqual({ path: ["Connection Error"], value: "SMD Pad (CGND): TP2_1 is disconnected" });
+      expect(leaves[2].path).toEqual(["Clearance Error", "Hole to Track", "copperThickness1oz"]);
+      expect(leaves[3].path).toEqual([]);
+      expect(flattenDrcTree([{ rule: "Clearance", primitiveIds: ["a"], items: ["trk-1"] }])).toHaveLength(1);
     });
   });
 

@@ -1,6 +1,7 @@
 import {
   apiError,
   ensureApi,
+  isRecord,
   numeric,
   optionalCall,
   sanitize,
@@ -33,7 +34,9 @@ import { inspectPcb3d, fetchPcb3dView } from "../reporting/pcb3dInspection.js";
 import type { EasyEdaApi, RpcHandler } from "../types.js";
 import {
   filterAndLimitViolations,
+  flattenDrcTree,
   normalizeDrcViolation,
+  previewDrcRaw,
   summarizeDrcViolations,
   type EditorDrcComparison
 } from "./pcbDrcNormalizer.js";
@@ -150,6 +153,57 @@ export async function getPcbNetNames(api: () => EasyEdaApi): Promise<unknown[]> 
   return toArray(await eda.pcb_Net.getAllNetName());
 }
 
+/** `IPCB_DrcResult` from `pcb_Drc.getDrcResult()` (EasyEDA 4.1.93+). */
+interface NativeDrcResult {
+  state: string;
+  totalCount: number;
+  failedItems: number;
+  violations: unknown[];
+  checkedAt?: number;
+  groups?: unknown;
+}
+
+/**
+ * Reads the stored result of the DRC run that started at `startedAt` without re-running DRC.
+ * Returns `undefined` when the API is missing, no run is recorded, or the stored result predates this run.
+ */
+async function readNativeDrcResult(
+  drcApi: Record<string, any>,
+  startedAt: number
+): Promise<NativeDrcResult | undefined> {
+  if (typeof drcApi.getDrcResult !== "function") return undefined;
+  const result = await optionalCall(() => drcApi.getDrcResult());
+  if (!isRecord(result)) return undefined;
+  const state = stringOrUndefined(result.state);
+  if (!state || state === "notChecked" || state === "checking") return undefined;
+  const rawCheckedAt = numeric(result.checkedAt);
+  // Seconds or milliseconds; allow a little clock skew between the call and EasyEDA's timestamp.
+  const checkedAtMs = rawCheckedAt === undefined ? undefined : rawCheckedAt < 1e12 ? rawCheckedAt * 1000 : rawCheckedAt;
+  if (checkedAtMs !== undefined && checkedAtMs < startedAt - 2000) return undefined;
+  const violations = Array.isArray(result.violations) ? result.violations : [];
+  return {
+    state,
+    totalCount: numeric(result.totalCount) ?? violations.length,
+    failedItems: numeric(result.failedItems) ?? 0,
+    violations,
+    checkedAt: rawCheckedAt,
+    groups: Array.isArray(result.groups) ? sanitize(result.groups) : undefined
+  };
+}
+
+/** Board layer names by `EPCB_LayerId` (inner layers may be renamed, e.g. "PWR"). */
+async function readLayerNames(eda: EasyEdaApi): Promise<Map<number, string>> {
+  const names = new Map<number, string>();
+  const layers = toArray(await optionalCall(() => eda.pcb_Layer?.getAllLayers?.()));
+  for (const layer of layers) {
+    if (!isRecord(layer)) continue;
+    const id = numeric((layer as any).id ?? (layer as any).layerId);
+    const name = stringOrUndefined((layer as any).name ?? (layer as any).layerName);
+    if (id !== undefined && name) names.set(id, name);
+  }
+  return names;
+}
+
 export function createPcbHandlers(api: () => EasyEdaApi): Record<string, RpcHandler> {
   async function runDrc(params: Record<string, any>): Promise<Record<string, unknown>> {
     const eda = api();
@@ -182,24 +236,34 @@ export function createPcbHandlers(api: () => EasyEdaApi): Record<string, RpcHand
     const executionId = `drc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const executedAt = new Date().toISOString();
 
+    const drcApi = eda.pcb_Drc as Record<string, any>;
     const startedAt = Date.now();
     let rawResult: unknown;
     try {
-      rawResult = await eda.pcb_Drc.check(strict);
+      // check(strict, userInterface, includeVerboseError): userInterface=false keeps the DRC panel closed;
+      // includeVerboseError=true returns the violation records (a grouped tree) instead of a pass/fail boolean.
+      rawResult = await drcApi.check(strict, false, true);
     } catch (err) {
       throw apiError("drc_failed", `Native PCB DRC check failed: ${(err as Error)?.message || String(err)}`);
     }
     const durationMs = Date.now() - startedAt;
+    // Summary of the run just made (EasyEDA 4.1.93+); never re-runs DRC.
+    const nativeResult = await readNativeDrcResult(drcApi, startedAt);
 
     let rawViolations: unknown[] = [];
+    let groupPaths: Array<string[] | undefined> = [];
+    let source = "check_verbose";
     let passed = true;
     let nativeReportedErrors = 0;
     let nativeReportedWarnings = 0;
 
     if (Array.isArray(rawResult)) {
-      rawViolations = rawResult;
-      passed = rawResult.length === 0;
+      const leaves = flattenDrcTree(rawResult);
+      rawViolations = leaves.map((leaf) => leaf.value);
+      groupPaths = leaves.map((leaf) => leaf.path);
+      passed = leaves.length === 0;
     } else if (rawResult && typeof rawResult === "object") {
+      source = "check_object";
       const rawObj = rawResult as Record<string, any>;
       if (Array.isArray(rawObj.errors)) {
         rawViolations.push(...rawObj.errors);
@@ -221,24 +285,57 @@ export function createPcbHandlers(api: () => EasyEdaApi): Record<string, RpcHand
         passed = nativeReportedErrors === 0;
       }
     } else if (typeof rawResult === "boolean") {
+      // An EasyEDA build that ignores includeVerboseError returns only pass/fail.
+      source = "check_boolean";
       passed = rawResult;
-      nativeReportedErrors = rawResult ? 0 : 1;
-      if (!passed) {
-        rawViolations.push({
-          message: "Native PCB DRC check failed without detailed violation records.",
-          severity: "error",
-          rule: "General"
-        });
-      }
     }
 
-    const normalizedViolations = rawViolations.map((v, i) => normalizeDrcViolation(v, i));
+    // Verbose result empty or boolean-only while EasyEDA recorded violations: use the flat records it kept.
+    if (rawViolations.length === 0 && nativeResult && nativeResult.violations.length > 0) {
+      rawViolations = nativeResult.violations;
+      groupPaths = [];
+      source = "getDrcResult";
+      passed = false;
+    }
+    if (rawViolations.length === 0 && rawResult === false) {
+      nativeReportedErrors = 1;
+      rawViolations.push({
+        message:
+          "Native PCB DRC check failed without detailed violation records (EasyEDA returned only pass/fail). Open the DRC panel in EasyEDA for details.",
+        severity: "error",
+        rule: "General"
+      });
+    }
+
+    const layerNames = rawViolations.some((v) => isRecord(v) && Array.isArray((v as any).layerIds))
+      ? await readLayerNames(eda)
+      : undefined;
+    const normalizedViolations = rawViolations.map((v, i) =>
+      normalizeDrcViolation(v, i, { group: groupPaths[i], layerNames })
+    );
     const summary = summarizeDrcViolations(normalizedViolations);
 
     const totalErrors = Math.max(summary.errors, nativeReportedErrors);
     const totalWarnings = Math.max(summary.warnings, nativeReportedWarnings);
     if (totalErrors > 0) {
       passed = false;
+    }
+
+    const runWarnings: string[] = [];
+    let complete: boolean | null = null;
+    if (nativeResult) {
+      complete = nativeResult.state !== "incomplete" && nativeResult.failedItems === 0;
+      if (!complete) {
+        passed = false;
+        runWarnings.push(
+          `EasyEDA reports ${nativeResult.failedItems} DRC rule(s) that failed to check: the result is incomplete and must not be treated as passed.`
+        );
+      }
+      if (nativeResult.totalCount > normalizedViolations.length) {
+        runWarnings.push(
+          `EasyEDA counts ${nativeResult.totalCount} violation(s) but ${normalizedViolations.length} record(s) were parsed from ${source}.`
+        );
+      }
     }
 
     // Optional comparison against editor-side live DRC error list or state
@@ -250,8 +347,11 @@ export function createPcbHandlers(api: () => EasyEdaApi): Record<string, RpcHand
 
     if (compareWithEditor) {
       try {
-        const drcApi = (eda.pcb_Drc ?? {}) as Record<string, any>;
-        if (typeof drcApi.getDrcErrors === "function") {
+        if (nativeResult) {
+          // Official summary of the same run: totalCount counts every violation (errors and warnings).
+          editorErrorCount = nativeResult.totalCount;
+          editorApiQueried = true;
+        } else if (typeof drcApi.getDrcErrors === "function") {
           const list = toArray(await drcApi.getDrcErrors());
           editorErrorCount = list.length;
           editorApiQueried = true;
@@ -274,12 +374,17 @@ export function createPcbHandlers(api: () => EasyEdaApi): Record<string, RpcHand
         if (activeConfig && typeof activeConfig === "object") {
           ruleConfigName = stringOrUndefined((activeConfig as any).name ?? (activeConfig as any).ruleName);
         }
+        if (!ruleConfigName) {
+          ruleConfigName = stringOrUndefined(await optionalCall(() => drcApi.getCurrentRuleConfigurationName?.()));
+        }
 
         if (editorApiQueried && editorErrorCount !== undefined) {
-          matched = editorErrorCount === totalErrors;
+          const checkCount = nativeResult ? normalizedViolations.length : totalErrors;
+          const unit = nativeResult ? "violation(s)" : "error(s)";
+          matched = editorErrorCount === checkCount;
           editorNote = matched
-            ? `DRC check results match editor live error state (${totalErrors} error(s)).`
-            : `Discrepancy: check returned ${totalErrors} error(s) vs editor reported ${editorErrorCount} error(s).`;
+            ? `DRC check results match editor live error state (${checkCount} ${unit}).`
+            : `Discrepancy: check returned ${checkCount} ${unit} vs editor reported ${editorErrorCount} ${unit}.`;
         }
       } catch {
         // Non-fatal if editor error query is not implemented
@@ -318,8 +423,23 @@ export function createPcbHandlers(api: () => EasyEdaApi): Record<string, RpcHand
       capturedAt: currentTarget.capturedAt,
       durationMs,
       strict,
-      warnings: filterWarnings,
-      rawResult: sanitize(rawResult)
+      source,
+      complete,
+      nativeResult: nativeResult
+        ? {
+            state: nativeResult.state,
+            totalCount: nativeResult.totalCount,
+            failedItems: nativeResult.failedItems,
+            checkedAt: nativeResult.checkedAt,
+            groups: nativeResult.groups
+          }
+        : undefined,
+      notes: [
+        "Violation coordinates are in mil (EasyEDA PCB API units); distances parsed from DRC text keep the unit shown (evidence.unit).",
+        "objects[].id is the EasyEDA primitive id (e.g. e6981), or designator_pin for pads (e.g. TP2_1)."
+      ],
+      warnings: [...runWarnings, ...filterWarnings],
+      rawResult: previewDrcRaw(rawResult)
     };
   }
 

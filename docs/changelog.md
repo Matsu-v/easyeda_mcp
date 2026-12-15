@@ -4,8 +4,10 @@ All notable changes to the EasyEDA Pro MCP server and browser extension are docu
 
 For packaged `.eext` and `.mcpb` downloads and checksums, see [GitHub Releases](https://github.com/VLab-Software/easyeda_mcp/releases).
 
-## Unreleased (Extension `0.5.2`)
+## Unreleased (Extension `0.5.3`)
 
+- fix(pcb): `easyeda_run_drc` returns the real violation list: it calls `pcb_Drc.check(strict, false, true)` (verbose records, no DRC panel), flattens EasyEDA's grouped tree and normalizes each record into `rule`, `category`, `objects[{kind, net, id}]`, `layer` and `message`; `pcb_Drc.getDrcResult()` (EasyEDA 4.1.93+) supplies records when only pass/fail comes back and marks incomplete runs as not passed
+- fix(pcb): tracks and vias are created with the official positional signatures `pcb_PrimitiveLine.create(net, layer, startX, startY, endX, endY, lineWidth)` and `pcb_PrimitiveVia.create(net, x, y, holeDiameter, diameter, ...)`; values stay native mil, with mil defaults and a warning for values that look like mm
 - fix(pcb): copper zones now use the official EasyEDA Pro pour API (`pcb_PrimitivePour`, `pcb_PrimitivePoured`, `pcb_PrimitiveFill`, `pcb_MathPolygon`) to list, create, modify, delete and refill pours; the non-existent `pcb_PrimitiveCopperArea` stays only as a feature-detected fallback, and `pcb_PrimitiveRegion` is no longer used for copper zones
 - feat(pcb): `fillType` accepts `solid`, `90grid`/`hatched`, `45grid` and `fill` (static copper fill); pour options `pourName`, `pourPriority`, `preserveSilos`, `lineWidth`, `primitiveLock` and `rebuild` go in `properties`; rebuild can target one pour, one layer or the whole board
 - feat(extension): `easyeda_get_context` reports `pcb_PrimitivePour.*`, `pcb_PrimitiveFill.*`, `pcb_MathPolygon.createPolygon` and derived `copperZone.*` capabilities

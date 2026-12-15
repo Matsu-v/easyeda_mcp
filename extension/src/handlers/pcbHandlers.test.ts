@@ -445,6 +445,168 @@ describe("Extension PCB Handlers - Pads and Components", () => {
       expect(result.editorComparison.note).toContain("Discrepancy");
     });
 
+    describe("verbose EasyEDA DRC (check(strict, false, true))", () => {
+      const verboseTree = [
+        {
+          name: "Connection Error (4)",
+          children: [
+            "SMD Pad (CGND): TP2_1 is disconnected",
+            "SMD Pad (CGND): TP2_2 is disconnected",
+            "SMD Pad (CGND): TP3_1 is disconnected",
+            "SMD Pad (CGND): TP3_2 is disconnected"
+          ]
+        },
+        {
+          name: "Clearance Error (1)",
+          children: [
+            {
+              name: "Hole to Track",
+              children: [
+                {
+                  name: "copperThickness1oz",
+                  children: ["Track (3V3): e6981, Hole (CGND): e1906, PWR, distance 0mm, should be >= 0.176mm"]
+                }
+              ]
+            }
+          ]
+        }
+      ];
+
+      it("requests verbose records without UI and returns every violation from the grouped tree", async () => {
+        const mockApi = makeMockApi();
+        mockApi.pcb_Drc.check = vi.fn(async () => verboseTree);
+        mockApi.pcb_Drc.getDrcErrors = vi.fn(async () => []);
+        const handlers = createPcbHandlers(() => mockApi);
+
+        const result = (await handlers.runDrc({ strict: true, compareWithEditor: false })) as any;
+
+        expect(mockApi.pcb_Drc.check).toHaveBeenCalledWith(true, false, true);
+        expect(result.source).toBe("check_verbose");
+        expect(result.passed).toBe(false);
+        expect(result.violationsCount).toBe(5);
+        expect(result.errorsCount).toBe(5);
+        expect(result.summary.byCategory).toEqual({ Connection: 4, Clearance: 1 });
+
+        const connection = result.violations[0];
+        expect(connection.rule).toBe("Connection");
+        expect(connection.category).toBe("Connection");
+        expect(connection.objects).toEqual([{ kind: "SMD Pad", net: "CGND", id: "TP2_1" }]);
+        expect(connection.message).toBe("Connection Error, SMD Pad (CGND): TP2_1 is disconnected");
+
+        const clearance = result.violations[4];
+        expect(clearance).toMatchObject({
+          rule: "Hole to Track",
+          category: "Clearance",
+          ruleName: "copperThickness1oz",
+          layer: "PWR",
+          message:
+            "Clearance Error, Hole to Track, copperThickness1oz, Track (3V3): e6981, Hole (CGND): e1906, PWR, distance 0mm, should be >= 0.176mm",
+          objects: [
+            { kind: "Track", net: "3V3", id: "e6981" },
+            { kind: "Hole", net: "CGND", id: "e1906" }
+          ]
+        });
+        expect(clearance.evidence).toMatchObject({ actual: 0, expected: 0.176, unit: "mm" });
+      });
+
+      it("accepts a flat array of panel strings", async () => {
+        const mockApi = makeMockApi();
+        mockApi.pcb_Drc.check = vi.fn(async () => [
+          "Clearance Error, Hole to Track, copperThickness1oz, Track (3V3): e6981, Hole (CGND): e1906, PWR, distance 0mm, should be >= 0.176mm"
+        ]);
+        const handlers = createPcbHandlers(() => mockApi);
+
+        const result = (await handlers.runDrc({ compareWithEditor: false })) as any;
+
+        expect(result.violationsCount).toBe(1);
+        expect(result.violations[0]).toMatchObject({ rule: "Hole to Track", category: "Clearance", layer: "PWR" });
+      });
+
+      it("uses getDrcResult records when check returns only a boolean, with board layer names", async () => {
+        const mockApi: any = makeMockApi();
+        mockApi.pcb_Drc.check = vi.fn(async () => false);
+        mockApi.pcb_Drc.getDrcResult = vi.fn(async () => ({
+          state: "failed",
+          totalCount: 1,
+          failedItems: 0,
+          checkedAt: Date.now(),
+          violations: [
+            {
+              ruleName: "copperThickness1oz",
+              errorType: "Clearance Error",
+              layerIds: [15],
+              position: { x: 10, y: 20 },
+              obj1: "e6981",
+              obj1Type: "Track",
+              obj2: "e1906",
+              obj2Type: "Hole",
+              explanation: "Track (3V3): e6981, Hole (CGND): e1906, distance 0mm, should be >= 0.176mm",
+              globalIndex: "v-1"
+            }
+          ]
+        }));
+        mockApi.pcb_Layer = { getAllLayers: vi.fn(async () => [{ id: 15, name: "PWR" }]) };
+        const handlers = createPcbHandlers(() => mockApi);
+
+        const result = (await handlers.runDrc({})) as any;
+
+        expect(result.source).toBe("getDrcResult");
+        expect(result.complete).toBe(true);
+        expect(result.violationsCount).toBe(1);
+        expect(result.violations[0]).toMatchObject({
+          id: "v-1",
+          rule: "copperThickness1oz",
+          category: "Clearance",
+          layer: "PWR",
+          coordinates: { x: 10, y: 20 }
+        });
+        expect(result.violations[0].objects).toEqual([
+          { kind: "Track", id: "e6981", net: "3V3" },
+          { kind: "Hole", id: "e1906", net: "CGND" }
+        ]);
+        expect(result.editorComparison.matched).toBe(true);
+        expect(result.editorComparison.editorErrorCount).toBe(1);
+      });
+
+      it("never reports an incomplete EasyEDA result as passed", async () => {
+        const mockApi: any = makeMockApi();
+        mockApi.pcb_Drc.check = vi.fn(async () => []);
+        mockApi.pcb_Drc.getDrcResult = vi.fn(async () => ({
+          state: "incomplete",
+          totalCount: 0,
+          failedItems: 2,
+          checkedAt: Date.now(),
+          violations: []
+        }));
+        const handlers = createPcbHandlers(() => mockApi);
+
+        const result = (await handlers.runDrc({})) as any;
+
+        expect(result.passed).toBe(false);
+        expect(result.complete).toBe(false);
+        expect(result.warnings[0]).toContain("2 DRC rule(s) that failed to check");
+      });
+
+      it("ignores a stored getDrcResult from an earlier run", async () => {
+        const mockApi: any = makeMockApi();
+        mockApi.pcb_Drc.check = vi.fn(async () => []);
+        mockApi.pcb_Drc.getDrcResult = vi.fn(async () => ({
+          state: "failed",
+          totalCount: 3,
+          failedItems: 0,
+          checkedAt: Date.now() - 60_000,
+          violations: [{ errorType: "Clearance Error", obj1: "e1", obj1Type: "Track", explanation: "old" }]
+        }));
+        const handlers = createPcbHandlers(() => mockApi);
+
+        const result = (await handlers.runDrc({})) as any;
+
+        expect(result.passed).toBe(true);
+        expect(result.violationsCount).toBe(0);
+        expect(result.nativeResult).toBeUndefined();
+      });
+    });
+
     it("rejects when active document is not a PCB document", async () => {
       const mockApi = makeMockApi({
         uuid: "doc-sch-1",

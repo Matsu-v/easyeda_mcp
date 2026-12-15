@@ -1,11 +1,20 @@
 import { isRecord, numeric, pickString, sanitize, stringOrUndefined } from "../helpers.js";
+import { copperLayerName } from "../mutation/pcbCopperPour.js";
 
 export interface DrcEvidence {
   actual?: string | number;
   expected?: string | number;
   difference?: number;
   description?: string;
+  unit?: string;
   [key: string]: unknown;
+}
+
+/** One board object involved in a violation, e.g. `Track (3V3): e6981` → `{ kind: "Track", net: "3V3", id: "e6981" }`. */
+export interface DrcObjectRef {
+  kind: string;
+  net?: string;
+  id?: string;
 }
 
 export interface NormalizedDrcViolation {
@@ -15,7 +24,16 @@ export interface NormalizedDrcViolation {
   message: string;
   severity: "error" | "warning";
   primitiveIds: string[];
+  /** Objects involved in the violation (kind, net and id), parsed from the EasyEDA record or its text. */
+  objects?: DrcObjectRef[];
   layer?: string;
+  layerIds?: number[];
+  /** EasyEDA's own error type (DRC panel level 1, e.g. "Clearance Error"), when known. */
+  errorType?: string;
+  /** EasyEDA rule name from the rule configuration (e.g. "copperThickness1oz"), when known. */
+  ruleName?: string;
+  /** Group path in the verbose DRC tree (DRC panel levels above the record). */
+  group?: string[];
   nets: string[];
   coordinates?: {
     x?: number;
@@ -25,6 +43,20 @@ export interface NormalizedDrcViolation {
   };
   evidence?: DrcEvidence;
   raw: Record<string, unknown> | string;
+}
+
+/** Extra context for {@link normalizeDrcViolation}. */
+export interface DrcNormalizeContext {
+  /** Group labels above the record in the verbose DRC tree. */
+  group?: string[];
+  /** Board layer names by `EPCB_LayerId`, from `pcb_Layer.getAllLayers()`. */
+  layerNames?: ReadonlyMap<number, string>;
+}
+
+/** A leaf of the verbose DRC tree with the group labels above it. */
+export interface DrcTreeLeaf {
+  path: string[];
+  value: unknown;
 }
 
 export interface DrcSummary {
@@ -56,7 +88,7 @@ export interface EditorDrcComparison {
 export function classifyDrcRule(rawRule: string | undefined, message: string): { rule: string; category: string } {
   const combined = `${rawRule ?? ""} ${message}`.toLowerCase();
 
-  if (/clearance|distancia|clear/i.test(combined)) {
+  if (/clearance|distancia|clear|\bdistance\b/i.test(combined)) {
     if (/hole|drill|pad/i.test(combined) && /hole/i.test(combined)) {
       return { rule: "HoleClearance", category: "Hole" };
     }
@@ -72,6 +104,10 @@ export function classifyDrcRule(rawRule: string | undefined, message: string): {
 
   if (/unroute|ratsnest|incomplete|open net|desconectad/i.test(combined)) {
     return { rule: rawRule && !/general|error/i.test(rawRule) ? rawRule : "UnroutedNet", category: "Unrouted" };
+  }
+
+  if (/connection error|disconnect|not connected|unconnected/i.test(combined)) {
+    return { rule: rawRule && !/general|error/i.test(rawRule) ? rawRule : "Connection", category: "Connection" };
   }
 
   if (/width|largura/i.test(combined)) {
@@ -115,8 +151,10 @@ export function extractViolationCoordinates(
   rec: Record<string, unknown>,
   message: string
 ): { x?: number; y?: number; x2?: number; y2?: number } | undefined {
-  const directX = numeric(rec.x ?? rec.coordX ?? rec.x1);
-  const directY = numeric(rec.y ?? rec.coordY ?? rec.y1);
+  // IPCB_DrcViolation carries `position: { x, y }` in mil.
+  const position = isRecord(rec.position) ? (rec.position as Record<string, unknown>) : {};
+  const directX = numeric(rec.x ?? rec.coordX ?? rec.x1 ?? position.x);
+  const directY = numeric(rec.y ?? rec.coordY ?? rec.y1 ?? position.y);
   const directX2 = numeric(rec.x2);
   const directY2 = numeric(rec.y2);
 
@@ -202,16 +240,24 @@ export function extractViolationPrimitiveIds(rec: Record<string, unknown>, messa
  * Extracts structured evidence (actual value vs required/expected value).
  */
 export function extractViolationEvidence(rec: Record<string, unknown>, message: string): DrcEvidence | undefined {
-  let actual = rec.actual ?? rec.current ?? rec.real ?? rec.distance ?? rec.width ?? rec.value;
-  let expected = rec.expected ?? rec.required ?? rec.min ?? rec.limit ?? rec.ruleValue;
+  // IPCB_DrcViolation: `clearance` is the actual spacing, `minDistance` the rule minimum.
+  let actual = rec.actual ?? rec.current ?? rec.real ?? rec.distance ?? rec.clearance ?? rec.width ?? rec.value;
+  let expected = rec.expected ?? rec.required ?? rec.min ?? rec.limit ?? rec.ruleValue ?? rec.minDistance;
+  let unit: string | undefined;
 
   if (actual === undefined || expected === undefined) {
     // Attempt regex parsing from message:
     // "actual 0.12mm, required 0.20mm" or "actual: 0.12, expected: 0.2"
-    const actualMatch = message.match(/actual[:\s=]+([0-9.]+)\s*(?:mm|mil)?/i);
-    const expectedMatch = message.match(/(?:required|expected|min|limit)[:\s=]+([0-9.]+)\s*(?:mm|mil)?/i);
+    // EasyEDA DRC panel text: "distance 0mm, should be >= 0.176mm"
+    const actualMatch =
+      message.match(/actual[:\s=]+([0-9.]+)\s*(mm|mil)?/i) ??
+      message.match(/\bdistance[:\s=]+(-?[0-9.]+)\s*(mm|mil)?/i);
+    const expectedMatch =
+      message.match(/(?:required|expected|min|limit)[:\s=]+([0-9.]+)\s*(mm|mil)?/i) ??
+      message.match(/should be\s*(?:>=|<=|>|<|=|≥|≤)?\s*(-?[0-9.]+)\s*(mm|mil)?/i);
     if (actualMatch) actual = Number(actualMatch[1]);
     if (expectedMatch) expected = Number(expectedMatch[1]);
+    unit = actualMatch?.[2]?.toLowerCase() ?? expectedMatch?.[2]?.toLowerCase();
   }
 
   if (actual === undefined && expected === undefined) {
@@ -221,6 +267,7 @@ export function extractViolationEvidence(rec: Record<string, unknown>, message: 
   const evidence: DrcEvidence = {};
   if (actual !== undefined) evidence.actual = actual as string | number;
   if (expected !== undefined) evidence.expected = expected as string | number;
+  if (unit) evidence.unit = unit;
 
   const numActual = typeof actual === "number" ? actual : Number(actual);
   const numExpected = typeof expected === "number" ? expected : Number(expected);
@@ -238,62 +285,329 @@ export function extractViolationEvidence(rec: Record<string, unknown>, message: 
 /**
  * Normalizes a single raw violation record into a standard NormalizedDrcViolation.
  */
-export function normalizeDrcViolation(raw: unknown, index: number): NormalizedDrcViolation {
-  if (typeof raw === "string") {
-    const message = raw;
-    const { rule, category } = classifyDrcRule(undefined, message);
-    const coords = extractViolationCoordinates({}, message);
-    const nets = extractViolationNets({}, message);
-    const primitiveIds = extractViolationPrimitiveIds({}, message);
-    const evidence = extractViolationEvidence({}, message);
+export function normalizeDrcViolation(
+  raw: unknown,
+  index: number,
+  context: DrcNormalizeContext = {}
+): NormalizedDrcViolation {
+  const group = (context.group ?? []).map(cleanDrcLabel).filter((label): label is string => Boolean(label));
 
-    return {
-      id: `violation-${index + 1}`,
-      rule,
-      category,
-      message,
-      severity: /warn/i.test(message) ? "warning" : "error",
-      primitiveIds,
-      nets,
-      coordinates: coords,
-      evidence,
-      raw: message
-    };
+  if (typeof raw === "string") {
+    // A verbose-tree leaf string carries only the last panel level; prefix the group path so the
+    // message reads like the DRC panel ("Clearance Error, Hole to Track, ..., Track (3V3): e6981, ...").
+    const message = group.length ? [...group, raw].join(", ") : raw;
+    return buildDrcViolation({}, message, index, group, context, raw, /warn/i.test(message));
   }
 
   const rec = isRecord(raw) ? (raw as Record<string, unknown>) : {};
-  const rawRule = pickString(rec, ["rule", "ruleCode", "code", "type", "ruleType", "name"]);
-  const message =
-    pickString(rec, ["message", "desc", "description", "text", "detail", "error"]) ?? JSON.stringify(sanitize(rec));
-
-  const { rule, category } = classifyDrcRule(rawRule, message);
-
+  const text = ["message", "desc", "description", "text", "detail", "error", "explanation", "msg", "content"]
+    .map((key) => rec[key])
+    .find((value): value is string => typeof value === "string" && value.trim() !== "");
+  const message = text ?? composeDrcRecordMessage(rec, group) ?? JSON.stringify(sanitize(rec));
   const rawSeverity = String(rec.severity ?? rec.level ?? rec.type ?? "").toLowerCase();
-  const severity: "error" | "warning" = rawSeverity.includes("warn") ? "warning" : "error";
+  const warning = rawSeverity
+    ? rawSeverity.includes("warn")
+    : /warn/i.test(pickString(rec, ["errorType"]) ?? group[0] ?? "");
+  return buildDrcViolation(rec, message, index, group, context, sanitize(rec) as Record<string, unknown>, warning);
+}
 
+function buildDrcViolation(
+  rec: Record<string, unknown>,
+  message: string,
+  index: number,
+  group: string[],
+  context: DrcNormalizeContext,
+  rawOut: Record<string, unknown> | string,
+  warning: boolean
+): NormalizedDrcViolation {
+  const panel = parseDrcPanelText(message);
+  // DRC panel levels: [error type, check item, rule name], e.g. ["Clearance Error", "Hole to Track", "copperThickness1oz"].
+  const header = group.length ? group : panel.header;
+  const errorType = pickString(rec, ["errorType"]) ?? header[0];
+  const ruleName = pickString(rec, ["ruleName"]) ?? header[2];
+  const explicitRule = pickString(rec, ["rule", "ruleCode", "code", "type", "ruleType", "name"]);
+
+  let rule: string;
+  let category: string;
+  if (explicitRule || !errorType) {
+    ({ rule, category } = classifyDrcRule(explicitRule, message));
+  } else {
+    const family = drcErrorFamily(errorType);
+    category = family ?? classifyDrcRule(undefined, `${errorType} ${message}`).category;
+    if (pickString(rec, ["errorType"])) {
+      // IPCB_DrcViolation: errorType is either a family ("Clearance Error") or a check item ("Hole to Track").
+      rule = family ? (ruleName ?? family) : errorType;
+    } else {
+      rule = header[1] ?? category;
+    }
+  }
+
+  const layerIds = Array.isArray(rec.layerIds)
+    ? (rec.layerIds as unknown[]).filter((id): id is number => typeof id === "number")
+    : [];
   const layer =
     pickString(rec, ["layer", "layerName", "layerId"]) ??
-    (typeof rec.layer === "number" ? String(rec.layer) : undefined);
-  const coordinates = extractViolationCoordinates(rec, message);
-  const nets = extractViolationNets(rec, message);
-  const primitiveIds = extractViolationPrimitiveIds(rec, message);
-  const evidence = extractViolationEvidence(rec, message);
+    (typeof rec.layer === "number" ? String(rec.layer) : undefined) ??
+    (layerIds.length ? layerIds.map((id) => context.layerNames?.get(id) ?? drcLayerName(id)).join(", ") : undefined) ??
+    panel.layer;
 
-  const id = pickString(rec, ["id", "violationId", "uuid"]) ?? `violation-${index + 1}`;
+  const objects = mergeDrcObjects(recordDrcObjects(rec), panel.objects);
+  const nets = new Set(extractViolationNets(rec, message));
+  const primitiveIds = new Set(extractViolationPrimitiveIds(rec, message));
+  for (const object of objects) {
+    if (object.net) nets.add(object.net);
+    // `SMD Pad (CGND): TP2_1` names a pad as designator_pin, which is not a primitive id.
+    if (object.id && !(/pad/i.test(object.kind) && object.id.includes("_"))) primitiveIds.add(object.id);
+  }
 
-  return {
+  const id =
+    pickString(rec, ["id", "violationId", "uuid", "globalIndex"]) ??
+    (typeof rec.globalIndex === "number" ? String(rec.globalIndex) : undefined) ??
+    `violation-${index + 1}`;
+
+  const violation: NormalizedDrcViolation = {
     id,
     rule,
     category,
     message,
-    severity,
-    primitiveIds,
+    severity: warning ? "warning" : "error",
+    primitiveIds: Array.from(primitiveIds),
+    objects,
     layer,
-    nets,
-    coordinates,
-    evidence,
-    raw: sanitize(rec) as Record<string, unknown>
+    nets: Array.from(nets),
+    coordinates: extractViolationCoordinates(rec, message),
+    evidence: extractViolationEvidence(rec, message),
+    raw: rawOut
   };
+  if (layerIds.length) violation.layerIds = layerIds;
+  if (errorType) violation.errorType = errorType;
+  if (ruleName) violation.ruleName = ruleName;
+  if (group.length) violation.group = group;
+  return violation;
+}
+
+/** Message for a record without text, e.g. an IPCB_DrcViolation with an empty `explanation`. */
+function composeDrcRecordMessage(rec: Record<string, unknown>, group: string[]): string | undefined {
+  const parts = [...group];
+  for (const key of ["errorType", "ruleName"]) {
+    const value = pickString(rec, [key]);
+    if (value && !parts.includes(value)) parts.push(value);
+  }
+  for (const object of recordDrcObjects(rec)) {
+    parts.push(formatDrcObject(object));
+  }
+  return parts.length ? parts.join(", ") : undefined;
+}
+
+// `Track (3V3): e6981`, `Hole (CGND): e1906`, `SMD Pad (CGND): TP2_1`; the kind never spans a comma.
+const DRC_OBJECT_PATTERN =
+  /(?:^|[,;，]\s*)([\p{L}][\p{L}\p{N} _-]*?)\s*[(（]([^()（）]*)[)）]\s*[:：]\s*([^\s,;，]+)/gu;
+
+/** Parses the objects named in DRC text, e.g. `Track (3V3): e6981` → `{ kind: "Track", net: "3V3", id: "e6981" }`. */
+export function parseDrcObjects(text: string): DrcObjectRef[] {
+  const objects: DrcObjectRef[] = [];
+  for (const match of text.matchAll(DRC_OBJECT_PATTERN)) {
+    const kind = match[1]?.trim();
+    if (!kind) continue;
+    const object: DrcObjectRef = { kind };
+    const net = match[2]?.trim();
+    if (net) object.net = net;
+    const id = match[3]?.trim();
+    if (id) object.id = id;
+    objects.push(object);
+  }
+  return objects;
+}
+
+/**
+ * Splits DRC panel text such as
+ * `Clearance Error, Hole to Track, copperThickness1oz, Track (3V3): e6981, Hole (CGND): e1906, PWR, distance 0mm, should be >= 0.176mm`
+ * into the levels before the first object (header), the objects, and the layer after them.
+ */
+export function parseDrcPanelText(text: string): { header: string[]; objects: DrcObjectRef[]; layer?: string } {
+  const objects = parseDrcObjects(text);
+  if (!objects.length) return { header: [], objects };
+  const segments = text
+    .split(/[,，]\s*/)
+    .map((segment) => segment.trim())
+    .filter(Boolean);
+  const hasObject = (segment: string): boolean => parseDrcObjects(segment).length > 0;
+  const first = segments.findIndex(hasObject);
+  let last = first;
+  segments.forEach((segment, i) => {
+    if (hasObject(segment)) last = i;
+  });
+  const header =
+    first > 0
+      ? segments
+          .slice(0, first)
+          .map(cleanDrcLabel)
+          .filter((s): s is string => Boolean(s))
+      : [];
+  const layer = segments
+    .slice(last + 1)
+    .find(
+      (segment) =>
+        /^[\p{L}\p{N}_.+ -]{1,32}$/u.test(segment) &&
+        !/distance|should|disconnect|connect|error|clearance|\d+(?:\.\d+)?\s*(?:mm|mil)\b/i.test(segment)
+    );
+  return layer ? { header, objects, layer } : { header, objects };
+}
+
+/** `Clearance Error` → `Clearance`; `undefined` when the text is not an error family. */
+function drcErrorFamily(errorType: string): string | undefined {
+  const match = errorType.match(/^(.*?)\s*(?:errors?|错误)$/i);
+  const family = match?.[1]?.trim();
+  return family ? family : undefined;
+}
+
+/** Trims a DRC tree label and drops a trailing count, e.g. `Connection Error (4)` → `Connection Error`. */
+function cleanDrcLabel(label: unknown): string | undefined {
+  if (typeof label !== "string") return undefined;
+  const cleaned = label.replace(/\s*[(（]\s*\d+\s*[)）]\s*$/, "").trim();
+  return cleaned || undefined;
+}
+
+/** Objects from IPCB_DrcViolation fields `obj1`/`obj1Type`/`obj2`/`obj2Type`. */
+function recordDrcObjects(rec: Record<string, unknown>): DrcObjectRef[] {
+  const objects: DrcObjectRef[] = [];
+  for (const [idKey, typeKey] of [
+    ["obj1", "obj1Type"],
+    ["obj2", "obj2Type"]
+  ] as const) {
+    const rawId = stringOrUndefined(rec[idKey]);
+    const kind = stringOrUndefined(rec[typeKey]);
+    if (!rawId && !kind) continue;
+    const parsed = rawId ? parseDrcObjects(rawId) : [];
+    if (parsed.length) {
+      objects.push(...parsed);
+      continue;
+    }
+    const object: DrcObjectRef = { kind: kind ?? "Object" };
+    if (rawId) object.id = rawId;
+    objects.push(object);
+  }
+  return objects;
+}
+
+/** Record objects first; text objects add missing nets (matched by id) or are appended when new. */
+function mergeDrcObjects(primary: DrcObjectRef[], fromText: DrcObjectRef[]): DrcObjectRef[] {
+  const merged = primary.map((object) => ({ ...object }));
+  for (const candidate of fromText) {
+    const existing = candidate.id ? merged.find((object) => object.id === candidate.id) : undefined;
+    if (existing) {
+      if (!existing.net && candidate.net) existing.net = candidate.net;
+      if (existing.kind === "Object") existing.kind = candidate.kind;
+    } else if (
+      !merged.some(
+        (object) => object.kind === candidate.kind && object.net === candidate.net && object.id === candidate.id
+      )
+    ) {
+      merged.push({ ...candidate });
+    }
+  }
+  return merged;
+}
+
+function formatDrcObject(object: DrcObjectRef): string {
+  return `${object.kind} (${object.net ?? ""})${object.id ? `: ${object.id}` : ""}`;
+}
+
+const NON_COPPER_LAYER_NAMES: Record<number, string> = {
+  3: "TopSilkscreen",
+  4: "BottomSilkscreen",
+  5: "TopSolderMask",
+  6: "BottomSolderMask",
+  7: "TopPasteMask",
+  8: "BottomPasteMask",
+  9: "TopAssembly",
+  10: "BottomAssembly",
+  11: "BoardOutline",
+  12: "Multi",
+  13: "Document",
+  14: "Mechanical",
+  57: "Ratline",
+  58: "TopStiffener",
+  59: "BottomStiffener"
+};
+
+/** Default name for an `EPCB_LayerId` (used when the board's own layer names are not available). */
+export function drcLayerName(layerId: number): string {
+  return (
+    copperLayerName(layerId) ??
+    NON_COPPER_LAYER_NAMES[layerId] ??
+    (layerId >= 71 && layerId <= 100 ? `Custom${layerId - 70}` : `Layer${layerId}`)
+  );
+}
+
+const DRC_GROUP_KEYS = ["children", "childList", "subList", "nodes", "list"];
+const DRC_RECORD_LIST_KEYS = ["items", "errors", "violations", "data"];
+const DRC_LABEL_KEYS = ["title", "name", "label", "groupName", "typeName", "errorType", "ruleName", "text"];
+
+function looksLikeDrcRecord(node: Record<string, unknown>): boolean {
+  return ["obj1", "globalIndex", "explanation", "position", "layerIds"].some((key) => node[key] !== undefined);
+}
+
+/**
+ * Flattens the result of `pcb_Drc.check(strict, false, true)`.
+ *
+ * With `includeVerboseError=true` EasyEDA returns a grouped tree whose top-level length is the number of
+ * error categories, not the number of errors. Groups are records with a child array (`children`, `list`, ...);
+ * everything else is a leaf, returned with the labels of the groups above it.
+ */
+export function flattenDrcTree(raw: unknown, maxDepth = 12): DrcTreeLeaf[] {
+  const leaves: DrcTreeLeaf[] = [];
+  const walk = (node: unknown, path: string[], depth: number): void => {
+    if (node === null || node === undefined) return;
+    if (Array.isArray(node)) {
+      if (depth > maxDepth) {
+        leaves.push({ path, value: node });
+        return;
+      }
+      for (const item of node) walk(item, path, depth + 1);
+      return;
+    }
+    if (typeof node === "string" || typeof node === "number") {
+      const text = String(node).trim();
+      if (text) leaves.push({ path, value: text });
+      return;
+    }
+    if (!isRecord(node)) return;
+    const rec = node as Record<string, unknown>;
+    const childKey =
+      depth <= maxDepth && !looksLikeDrcRecord(rec)
+        ? (DRC_GROUP_KEYS.find((key) => Array.isArray(rec[key])) ??
+          DRC_RECORD_LIST_KEYS.find(
+            (key) =>
+              Array.isArray(rec[key]) &&
+              (rec[key] as unknown[]).length > 0 &&
+              (rec[key] as unknown[]).every((item) => isRecord(item))
+          ))
+        : undefined;
+    if (!childKey) {
+      leaves.push({ path, value: rec });
+      return;
+    }
+    const label = cleanDrcLabel(pickString(rec, DRC_LABEL_KEYS));
+    walk(rec[childKey], label ? [...path, label] : path, depth + 1);
+  };
+  walk(raw, [], 0);
+  return leaves;
+}
+
+/** Compact copy of a raw DRC result: deep enough to show the tree shape, small enough to return. */
+export function previewDrcRaw(value: unknown, depth = 0): unknown {
+  if (value === null || value === undefined || typeof value !== "object") return value;
+  if (depth >= 8) return "[MaxDepth]";
+  if (Array.isArray(value)) {
+    const head = value.slice(0, 3).map((item) => previewDrcRaw(item, depth + 1));
+    return value.length > 3 ? [...head, `... ${value.length - 3} more`] : head;
+  }
+  const output: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(value as Record<string, unknown>).slice(0, 40)) {
+    if (typeof item !== "function") output[key] = previewDrcRaw(item, depth + 1);
+  }
+  return output;
 }
 
 /**
@@ -362,6 +676,8 @@ export function filterAndLimitViolations(
       (v) =>
         v.rule.toLowerCase().includes(ruleFilter) ||
         v.category.toLowerCase().includes(ruleFilter) ||
+        (v.ruleName?.toLowerCase().includes(ruleFilter) ?? false) ||
+        (v.errorType?.toLowerCase().includes(ruleFilter) ?? false) ||
         v.message.toLowerCase().includes(ruleFilter)
     );
   }
