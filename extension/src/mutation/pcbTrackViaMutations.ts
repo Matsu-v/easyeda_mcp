@@ -34,7 +34,7 @@ export const DEFAULT_VIA_HOLE_MIL = 12; // about 0.3 mm
  * the active PCB tab (else it returns null), and its window bridge swallows canvas errors such as an unknown id, so
  * `pcb_PrimitiveLine.delete` still returns true.
  */
-const NOT_APPLIED_HINT =
+export const NOT_APPLIED_HINT =
   "EasyEDA changes nothing when the PCB is not the active tab in EasyEDA (another document, the 3D view or a dialog in front), " +
   "when the document is read-only, or when the id is no longer on the board (deleted or re-created by EasyEDA, e.g. after a merge). " +
   "Make the PCB tab active, list the tracks again for the current id, and prepare the change again.";
@@ -324,8 +324,12 @@ export async function fetchPcbTracks(
     includeRaw?: boolean;
     /** Also list arc tracks (`pcb_PrimitiveArc` on copper layers). Default true. */
     includeArcs?: boolean;
+    /** Skip this many matching tracks (paging). Default 0. */
+    offset?: number;
+    /** Internal callers that need every track: no limit and no 500 cap. */
+    all?: boolean;
   } = {}
-): Promise<{ total: number; count: number; tracks: NormalizedPcbTrack[] }> {
+): Promise<{ total: number; count: number; offset: number; nextOffset: number | null; tracks: NormalizedPcbTrack[] }> {
   let rawList: unknown[] = [];
   if (eda.pcb_PrimitiveTrack?.getAll) {
     rawList = toArray(await eda.pcb_PrimitiveTrack.getAll());
@@ -361,17 +365,39 @@ export async function fetchPcbTracks(
     tracks = tracks.filter((t) => String(t.layer).toLowerCase() === layerStr);
   }
 
-  const limit = filters.limit && filters.limit > 0 ? Math.min(filters.limit, 500) : 100;
   const count = tracks.length;
-  const limitedTracks = tracks.slice(0, limit);
+  const { offset, end, nextOffset } = pageWindow(count, filters);
+  return { total, count, offset, nextOffset, tracks: tracks.slice(offset, end) };
+}
 
-  return { total, count, tracks: limitedTracks };
+/** Max items one list call returns. */
+export const MAX_LIST_LIMIT = 500;
+
+/** The slice of `count` matches one page covers: default limit 100, at most 500, `all` takes everything. */
+export function pageWindow(
+  count: number,
+  filters: { limit?: number; offset?: number; all?: boolean }
+): { offset: number; end: number; nextOffset: number | null } {
+  const offset = Math.max(0, Math.floor(numeric(filters.offset) ?? 0));
+  if (filters.all) return { offset: 0, end: count, nextOffset: null };
+  const limit = filters.limit && filters.limit > 0 ? Math.min(filters.limit, MAX_LIST_LIMIT) : 100;
+  const end = Math.min(count, offset + limit);
+  return { offset, end, nextOffset: end < count ? end : null };
 }
 
 export async function fetchPcbVias(
   eda: EasyEdaApi,
-  filters: { net?: string; primitiveId?: string; limit?: number; includeRaw?: boolean } = {}
-): Promise<{ total: number; count: number; vias: NormalizedPcbVia[] }> {
+  filters: {
+    net?: string;
+    primitiveId?: string;
+    limit?: number;
+    includeRaw?: boolean;
+    /** Skip this many matching vias (paging). Default 0. */
+    offset?: number;
+    /** Internal callers that need every via: no limit and no 500 cap. */
+    all?: boolean;
+  } = {}
+): Promise<{ total: number; count: number; offset: number; nextOffset: number | null; vias: NormalizedPcbVia[] }> {
   let rawList: unknown[] = [];
   if (eda.pcb_PrimitiveVia?.getAll) {
     rawList = toArray(await eda.pcb_PrimitiveVia.getAll());
@@ -392,11 +418,9 @@ export async function fetchPcbVias(
     vias = vias.filter((v) => v.net?.toLowerCase() === net);
   }
 
-  const limit = filters.limit && filters.limit > 0 ? Math.min(filters.limit, 500) : 100;
   const count = vias.length;
-  const limitedVias = vias.slice(0, limit);
-
-  return { total, count, vias: limitedVias };
+  const { offset, end, nextOffset } = pageWindow(count, filters);
+  return { total, count, offset, nextOffset, vias: vias.slice(offset, end) };
 }
 
 export async function preparePcbTrackViaMutation(
@@ -892,7 +916,7 @@ export async function executePcbTrackViaMutation(
       // EasyEDA merges a new line into collinear same-net copper, or splits a track where the new line ends on it;
       // the created id is then gone, but the copper is there under other ids.
       const segment = { net: op.net, layer, startX: op.startX, startY: op.startY, endX: op.endX, endY: op.endY };
-      const { tracks: sameNetTracks } = await fetchPcbTracks(eda, { net: op.net, layer, limit: 500 });
+      const { tracks: sameNetTracks } = await fetchPcbTracks(eda, { net: op.net, layer, all: true });
       const covering = findTracksCoveringSegment(sameNetTracks, segment);
       if (!covering) {
         throw apiError(
@@ -1037,7 +1061,7 @@ export async function executePcbTrackViaMutation(
       // any other existing via is not evidence that this create worked.
       const { vias } = await fetchPcbVias(
         eda,
-        createdId ? { primitiveId: createdId, limit: 1 } : { net: op.net, limit: 500 }
+        createdId ? { primitiveId: createdId, limit: 1 } : { net: op.net, all: true }
       );
 
       const matchedVia = createdId

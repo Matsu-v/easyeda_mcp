@@ -761,11 +761,12 @@ export function createPcbHandlers(api: () => EasyEdaApi): Record<string, RpcHand
       throw apiError("wrong_document", "Getting PCB tracks requires an active PCB document.");
     }
 
-    const { total, count, tracks } = await fetchPcbTracks(eda, {
+    const { total, count, offset, nextOffset, tracks } = await fetchPcbTracks(eda, {
       net: params.net,
       layer: params.layer,
       primitiveId: params.primitiveId ?? params.trackId,
       limit: params.limit,
+      offset: params.offset,
       includeRaw: params.includeRaw
     });
 
@@ -773,6 +774,8 @@ export function createPcbHandlers(api: () => EasyEdaApi): Record<string, RpcHand
       target: currentTarget,
       totalTracks: total,
       count,
+      offset,
+      nextOffset,
       tracks
     };
   }
@@ -794,10 +797,11 @@ export function createPcbHandlers(api: () => EasyEdaApi): Record<string, RpcHand
       throw apiError("wrong_document", "Getting PCB vias requires an active PCB document.");
     }
 
-    const { total, count, vias } = await fetchPcbVias(eda, {
+    const { total, count, offset, nextOffset, vias } = await fetchPcbVias(eda, {
       net: params.net,
       primitiveId: params.primitiveId ?? params.viaId,
       limit: params.limit,
+      offset: params.offset,
       includeRaw: params.includeRaw
     });
 
@@ -805,6 +809,8 @@ export function createPcbHandlers(api: () => EasyEdaApi): Record<string, RpcHand
       target: currentTarget,
       totalVias: total,
       count,
+      offset,
+      nextOffset,
       vias
     };
   }

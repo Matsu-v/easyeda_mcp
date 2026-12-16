@@ -36,6 +36,8 @@ export type MutationPreview<TBefore = unknown, TAfter = unknown> = {
   requestedAfter: TAfter;
   changedKeys?: string[];
   scope: string;
+  /** Which project and document the change applies to, readable: a copy and its original share document ids. */
+  on?: string;
   impact?: string;
 };
 

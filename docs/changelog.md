@@ -4,7 +4,18 @@ All notable changes to the EasyEDA Pro MCP server and browser extension are docu
 
 For packaged `.eext` and `.mcpb` downloads and checksums, see [GitHub Releases](https://github.com/VLab-Software/easyeda_mcp/releases).
 
-## Unreleased (Extension `0.5.10`)
+## Unreleased (Extension `0.5.11`)
+
+### Unroute, batch delete and paging
+
+- fix(pcb): `unroute` did nothing. It called `pcb_Document.clearRouting({ nets })`, but `clearRouting` only takes `"all"` (its default: every route on the board), `"net"` or `"connection"` (both act on the selection) and silently ignores anything else. Unroute now deletes the tracks, arc tracks and vias of the given nets by id through `pcb_PrimitiveLine` / `pcb_PrimitiveArc` / `pcb_PrimitiveVia` `.delete`, in chunks of 200, and verifies the result (`deleted`, `remaining`, `remainingIds`, `complete`). The preview shows counts per kind and per net and warns about nets without copper; the confirm is refused when that copper changed since the preview
+- feat(pcb): `easyeda_prepare_pcb_routing` `unroute` takes `primitiveIds`: any mix of track, arc track, via and fill ids deleted in one confirmed mutation. Unknown ids are refused at prepare. Ids already gone at confirm are skipped, because one missing id makes EasyEDA skip its whole delete call
+- fix(pcb): the direct `easyeda_confirmed_action` `unroute` (it only ever called `clearRouting`) now refuses and points to the prepared unroute
+- feat(pcb): `easyeda_get_pcb_tracks` and `easyeda_get_pcb_vias` take `offset` and return `offset` and `nextOffset`, for boards with more than 500 tracks or vias
+- fix(pcb): net reports, airwire estimates, net-constraint lengths and the create readbacks read every track and via instead of the first 500
+- fix: a write readback compares `rotation` modulo 360, so an imported -90 read back as 270 is no longer a mismatch
+- feat: every mutation preview names its target in `on` (project and document, with ids), and the prepare summaries print it; a copied project keeps its original's document ids
+- docs: the MCP server sends `instructions` to every client: do not reload the extension, restart EasyEDA or the server, or switch tabs while another session works on the board, plus the EasyEDA API pitfalls above. Also in `docs/safety.md`
 
 ### Arc tracks and track delete
 

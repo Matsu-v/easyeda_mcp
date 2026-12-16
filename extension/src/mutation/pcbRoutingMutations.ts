@@ -3,6 +3,7 @@ import { assertDocumentTargetMatch, extractDocumentIdentity } from "../identity.
 import { extensionMutations } from "./mutationManager.js";
 import type { EasyEdaApi } from "../types.js";
 import { summarizeRouting } from "../routingStatus.js";
+import { collectDeletion, describeCounts, executeDeletion, parsePrimitiveIds } from "./pcbPrimitiveDeletion.js";
 
 export type RoutingSummary = {
   totalNets: number;
@@ -179,25 +180,48 @@ export async function preparePcbRoutingMutation(
   }
 
   if (action === "unroute") {
-    const targetDesc =
-      nets && nets.length > 0 ? `${nets.length} specified nets (${nets.join(", ")})` : "all routed nets";
-    const impact = `DESTRUCTIVE: Unroutes copper traces and vias on the active PCB for ${targetDesc}.`;
+    // Deletes the copper by id (see pcbPrimitiveDeletion.ts): pcb_Document.clearRouting cannot target nets.
+    const primitiveIds = parsePrimitiveIds(params.primitiveIds ?? params.ids);
+    const request = {
+      nets,
+      primitiveIds,
+      allRouting: !nets?.length && !primitiveIds?.length
+    };
+    const collected = await collectDeletion(eda, request);
+    if (collected.total === 0) {
+      throw apiError(
+        "nothing_to_delete",
+        nets?.length
+          ? `No tracks, arc tracks or vias on net(s) ${nets.join(", ")} on the active PCB.`
+          : "No tracks, arc tracks or vias on the active PCB."
+      );
+    }
+
+    const scopeParts = [
+      ...(nets?.length ? [`net(s) ${nets.join(", ")}`] : []),
+      ...(primitiveIds?.length ? [`${primitiveIds.length} listed primitive id(s)`] : []),
+      ...(request.allRouting ? ["ALL nets on the board"] : [])
+    ];
+    const warnings = [
+      ...(collected.netsWithoutCopper.length > 0
+        ? [`No copper found on net(s): ${collected.netsWithoutCopper.join(", ")}. Check the spelling.`]
+        : []),
+      ...(collected.lockedCount > 0 ? [`${collected.lockedCount} of them are locked.`] : [])
+    ];
+    const impact =
+      `DESTRUCTIVE: deletes ${describeCounts(collected.counts)} (${collected.total} primitives) for ${scopeParts.join(" and ")}.` +
+      " Copper pours are not refilled.";
 
     const preview = {
       impact,
       scope: `document:${currentTarget.documentId ?? "active_pcb"}`,
-      before: {
-        totalNets: currentSummary.totalNets,
-        routedNets: currentSummary.routedNets,
-        unroutedNets: currentSummary.unroutedNets,
-        completionPercent: currentSummary.completionPercent
-      },
+      before: { ...collected.counts },
       requestedAfter: {
         action: "unroute",
-        targetNets: nets ?? "all",
-        clearedRoutes: true
+        deleted: collected.counts,
+        total: collected.total
       },
-      changedKeys: ["unrouted", "unroutedNets", "completionPercent"]
+      changedKeys: ["lines", "arcs", "vias", "fills"]
     };
 
     const record = extensionMutations.prepare({
@@ -206,7 +230,10 @@ export async function preparePcbRoutingMutation(
       target: currentTarget,
       operation: {
         action: "unroute",
-        nets
+        nets,
+        primitiveIds,
+        allRouting: request.allRouting,
+        plan: collected.plan
       },
       before: preview.before,
       requestedAfter: preview.requestedAfter,
@@ -222,6 +249,10 @@ export async function preparePcbRoutingMutation(
       action: "unroute",
       target: record.target,
       preview: record.preview,
+      deletes: collected.counts,
+      byNet: collected.byNet.slice(0, 25),
+      sampleIds: collected.sampleIds,
+      ...(warnings.length > 0 ? { warnings } : {}),
       expiresAt: record.expiresAt
     };
   }
@@ -271,33 +302,27 @@ export async function executePcbRoutingMutation(
   }
 
   if (op.action === "unroute") {
-    const unrouteFn = eda.pcb_Document?.unRoute ?? eda.pcb_Document?.unroute ?? eda.pcb_Document?.clearRouting;
-
-    if (!unrouteFn) {
+    if (!op.plan) {
       throw apiError(
-        "unsupported_api",
-        "EasyEDA Pro native unRoute/clearRouting API method is unavailable on the current platform."
+        "stale_mutation",
+        "This unroute was prepared by an older bridge extension. Prepare it again with easyeda_prepare_pcb_routing."
       );
     }
-
-    await unrouteFn.call(eda.pcb_Document, { nets: op.nets });
-
-    const readback = await fetchRoutingSummary(api);
-    if (!readback.countsKnown)
-      throw apiError(
-        "write_readback_unknown",
-        "Native routing operation completed, but connectivity could not be verified."
-      );
+    const result = await executeDeletion(eda, op.plan);
+    const routing = await optionalCall(() => fetchRoutingSummary(api));
     return {
       executed: true,
       readback: {
-        method: "native",
-        unrouted: true,
-        totalNets: readback.totalNets,
-        routedNets: readback.routedNets,
-        unroutedNets: readback.unroutedNets,
-        completionPercent: readback.completionPercent,
-        verified: true
+        method: "delete_by_id",
+        unrouted: result.complete,
+        ...result,
+        ...(routing?.countsKnown
+          ? {
+              routedNets: routing.routedNets,
+              unroutedNets: routing.unroutedNets,
+              completionPercent: routing.completionPercent
+            }
+          : {})
       }
     };
   }

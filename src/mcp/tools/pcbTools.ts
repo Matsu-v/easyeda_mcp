@@ -154,11 +154,12 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
 
         const mutationId = String(result.mutationId ?? "");
         const confirmation = String(result.confirmation ?? "");
-        const preview = (result.preview as { impact?: string; scope?: string }) ?? {};
+        const preview = (result.preview as { impact?: string; scope?: string; on?: string }) ?? {};
         const summary = [
           `Prepared PCB component transformation '${action}':`,
           `Impact: ${preview.impact ?? "none"}`,
           `Scope: ${preview.scope ?? "active document"}`,
+          ...(preview.on ? [`On: ${preview.on}`] : []),
           `Confirmation phrase required: "${confirmation}"`,
           `Review the preview and run easyeda_confirmed_action with action="mutation", params={ mutationId: "${mutationId}" }, and the exact confirmation string.`
         ].join("\n");
@@ -266,11 +267,12 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
 
         const mutationId = String(result.mutationId ?? "");
         const confirmation = String(result.confirmation ?? "");
-        const preview = (result.preview as { impact?: string; scope?: string }) ?? {};
+        const preview = (result.preview as { impact?: string; scope?: string; on?: string }) ?? {};
         const summary = [
           `Prepared PCB board outline mutation '${action}':`,
           `Impact: ${preview.impact ?? "none"}`,
           `Scope: ${preview.scope ?? "active document"}`,
+          ...(preview.on ? [`On: ${preview.on}`] : []),
           `Confirmation phrase required: "${confirmation}"`,
           `Review the preview and run easyeda_confirmed_action with action="mutation", params={ mutationId: "${mutationId}" }, and the exact confirmation string.`
         ].join("\n");
@@ -287,15 +289,25 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
     {
       title: "Prepare PCB Auto-routing or Unrouting",
       description:
-        "Prepares native auto-routing or destructive unrouting of tracks/vias on the active PCB canvas with explicit nets scope, safety preview, and exact confirmation phrase. Does not modify the PCB until confirmed.",
+        "Prepares native auto-routing, or destructive unrouting: deleting the tracks, arc tracks and vias of the given nets, or any list of track, arc, via and fill primitive ids, in one confirmed and verified mutation. Safety preview and exact confirmation phrase; does not modify the PCB until confirmed. Without nets and primitiveIds, unroute deletes ALL tracks, arc tracks and vias on the board.",
       inputSchema: {
         action: z
           .enum(["autoroute", "unroute"])
-          .describe("Routing operation: autoroute to route traces, or unroute to destructively clear tracks/vias."),
+          .describe(
+            "Routing operation: autoroute to route traces, or unroute to destructively delete tracks, arc tracks and vias (by nets) or listed primitives (by primitiveIds)."
+          ),
         nets: z
           .array(z.string())
           .optional()
-          .describe("Explicit array of net names to target (e.g. ['GND', 'VCC']). If omitted, targets all nets."),
+          .describe(
+            "Explicit array of net names to target (e.g. ['GND', 'VCC']). Unroute deletes every track, arc track and via on them. If omitted together with primitiveIds, targets all nets."
+          ),
+        primitiveIds: z
+          .array(z.string().min(1))
+          .optional()
+          .describe(
+            "Unroute only: primitive ids of tracks, arc tracks, vias or fills to delete in one mutation (ids from easyeda_get_pcb_tracks / easyeda_get_pcb_vias). Combined with nets, both are deleted. Unknown ids are refused."
+          ),
         ignoreNets: z.array(z.string()).optional().describe("Array of net names to exclude from autorouting."),
         keepExistingRoutes: z
           .boolean()
@@ -311,21 +323,22 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
         openWorldHint: false
       }
     },
-    async ({ action, nets, ignoreNets, keepExistingRoutes, target, timeoutMs }) => {
+    async ({ action, nets, primitiveIds, ignoreNets, keepExistingRoutes, target, timeoutMs }) => {
       try {
         const result = (await bridge.call(
           "preparePcbRouting",
-          { action, nets, ignoreNets, keepExistingRoutes, target },
+          { action, nets, primitiveIds, ignoreNets, keepExistingRoutes, target },
           timeoutMs
         )) as Record<string, unknown>;
 
         const mutationId = String(result.mutationId ?? "");
         const confirmation = String(result.confirmation ?? "");
-        const preview = (result.preview as { impact?: string; scope?: string }) ?? {};
+        const preview = (result.preview as { impact?: string; scope?: string; on?: string }) ?? {};
         const summary = [
           `Prepared PCB routing mutation '${action}':`,
           `Impact: ${preview.impact ?? "none"}`,
           `Scope: ${preview.scope ?? "active document"}`,
+          ...(preview.on ? [`On: ${preview.on}`] : []),
           `Confirmation phrase required: "${confirmation}"`,
           `Review the preview and run easyeda_confirmed_action with action="mutation", params={ mutationId: "${mutationId}" }, and the exact confirmation string.`
         ].join("\n");
@@ -370,11 +383,12 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
 
         const mutationId = String(result.mutationId ?? "");
         const confirmation = String(result.confirmation ?? "");
-        const preview = (result.preview as { impact?: string; scope?: string }) ?? {};
+        const preview = (result.preview as { impact?: string; scope?: string; on?: string }) ?? {};
         const summary = [
           `Prepared PCB auto-layout mutation:`,
           `Impact: ${preview.impact ?? "none"}`,
           `Scope: ${preview.scope ?? "active document"}`,
+          ...(preview.on ? [`On: ${preview.on}`] : []),
           `Confirmation phrase required: "${confirmation}"`,
           `Review the preview and run easyeda_confirmed_action with action="mutation", params={ mutationId: "${mutationId}" }, and the exact confirmation string.`
         ].join("\n");
@@ -400,6 +414,14 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
         .describe("Optional filter by layer name or layer ID (e.g. 1, 'TopLayer', 2, 'BottomLayer')."),
       primitiveId: z.string().min(1).optional().describe("Optional filter by track primitive ID."),
       limit: z.number().int().positive().max(500).default(100).describe("Maximum number of tracks to return."),
+      offset: z
+        .number()
+        .int()
+        .min(0)
+        .default(0)
+        .describe(
+          "Skip this many matching tracks, for paging past 500. The result's nextOffset is the next page (null at the end)."
+        ),
       includeRaw: z.boolean().default(false).describe("Include raw underlying primitive data."),
       target: DocumentTargetSchema.optional(),
       timeoutMs: DefaultTimeoutSchema.default(30_000)
@@ -417,6 +439,14 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
       net: z.string().min(1).optional().describe("Optional filter by net name (e.g. 'GND', 'VCC')."),
       primitiveId: z.string().min(1).optional().describe("Optional filter by via primitive ID."),
       limit: z.number().int().positive().max(500).default(100).describe("Maximum number of vias to return."),
+      offset: z
+        .number()
+        .int()
+        .min(0)
+        .default(0)
+        .describe(
+          "Skip this many matching vias, for paging past 500. The result's nextOffset is the next page (null at the end)."
+        ),
       includeRaw: z.boolean().default(false).describe("Include raw underlying primitive data."),
       target: DocumentTargetSchema.optional(),
       timeoutMs: DefaultTimeoutSchema.default(30_000)
@@ -472,11 +502,12 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
 
         const mutationId = String(result.mutationId ?? "");
         const confirmation = String(result.confirmation ?? "");
-        const preview = (result.preview as { impact?: string; scope?: string }) ?? {};
+        const preview = (result.preview as { impact?: string; scope?: string; on?: string }) ?? {};
         const summary = [
           `Prepared PCB ${params.entity} ${params.action} mutation:`,
           `Impact: ${preview.impact ?? "none"}`,
           `Scope: ${preview.scope ?? "active document"}`,
+          ...(preview.on ? [`On: ${preview.on}`] : []),
           `Confirmation phrase required: "${confirmation}"`,
           `Review the preview and run easyeda_confirmed_action with action="mutation", params={ mutationId: "${mutationId}" }, and the exact confirmation string.`
         ].join("\n");
@@ -615,11 +646,12 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
 
         const mutationId = String(result.mutationId ?? "");
         const confirmation = String(result.confirmation ?? "");
-        const preview = (result.preview as { impact?: string; scope?: string }) ?? {};
+        const preview = (result.preview as { impact?: string; scope?: string; on?: string }) ?? {};
         const summary = [
           `Prepared PCB ${params.entity} ${params.action} mutation:`,
           `Impact: ${preview.impact ?? "none"}`,
           `Scope: ${preview.scope ?? "active document"}`,
+          ...(preview.on ? [`On: ${preview.on}`] : []),
           `Confirmation phrase required: "${confirmation}"`,
           `Review the preview and run easyeda_confirmed_action with action="mutation", params={ mutationId: "${mutationId}" }, and the exact confirmation string.`
         ].join("\n");
@@ -785,11 +817,12 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
 
         const mutationId = String(result.mutationId ?? "");
         const confirmation = String(result.confirmation ?? "");
-        const preview = (result.preview as { impact?: string; scope?: string }) ?? {};
+        const preview = (result.preview as { impact?: string; scope?: string; on?: string }) ?? {};
         const summary = [
           `Prepared PCB ${params.entity} ${params.action} mutation:`,
           `Impact: ${preview.impact ?? "none"}`,
           `Scope: ${preview.scope ?? "active document"}`,
+          ...(preview.on ? [`On: ${preview.on}`] : []),
           `Confirmation phrase required: "${confirmation}"`,
           `Review the preview and run easyeda_confirmed_action with action="mutation", params={ mutationId: "${mutationId}" }, and the exact confirmation string.`
         ].join("\n");
@@ -910,7 +943,7 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
         const result = (await bridge.call("preparePcbExternalImport", payload, timeoutMs)) as Record<string, unknown>;
 
         if (params.dryRunOnly || result.dryRun) {
-          const preview = (result.preview as { impact?: string; scope?: string }) ?? {};
+          const preview = (result.preview as { impact?: string; scope?: string; on?: string }) ?? {};
           const summary = [
             `Validated external ${params.format} content:`,
             `Status: Valid geometry`,
@@ -922,11 +955,12 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
 
         const mutationId = String(result.mutationId ?? "");
         const confirmation = String(result.confirmation ?? "");
-        const preview = (result.preview as { impact?: string; scope?: string }) ?? {};
+        const preview = (result.preview as { impact?: string; scope?: string; on?: string }) ?? {};
         const summary = [
           `Prepared PCB external import mutation (${params.format}):`,
           `Impact: ${preview.impact ?? "none"}`,
           `Scope: ${preview.scope ?? "active document"}`,
+          ...(preview.on ? [`On: ${preview.on}`] : []),
           `Confirmation phrase required: "${confirmation}"`,
           `Review the preview and run easyeda_confirmed_action with action="mutation", params={ mutationId: "${mutationId}" }, and the exact confirmation string.`
         ].join("\n");

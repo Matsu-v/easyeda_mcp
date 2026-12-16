@@ -33,6 +33,9 @@ describe("EasyEDA MCP server", () => {
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
 
     expect((await client.listTools()).tools).toHaveLength(76);
+    const instructions = client.getInstructions() ?? "";
+    expect(instructions).toMatch(/re-importing or reloading the bridge extension/);
+    expect(instructions).toMatch(/clearRouting\(type\) clears every route on the board/);
     const live = await client.callTool({ name: "easyeda_live_status", arguments: {} });
     expect(live.structuredContent).toEqual({ status, bridgeEndpoint: editor.endpoint });
     const doctor = await client.callTool({ name: "easyeda_doctor", arguments: {} });

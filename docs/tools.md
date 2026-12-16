@@ -720,13 +720,16 @@ Returns `mutationId`, exact confirmation token `CONFIRM pcb:<action> <mutationId
 
 Prepares native auto-routing or destructive unrouting of copper tracks and vias on the active PCB canvas. Supported actions:
 - `autoroute`: Routes traces natively for specified nets or all unrouted nets, preserving or rebuilding existing routes.
-- `unroute`: **Destructive operation** that clears and deletes routed tracks and vias for specified nets or across the entire board.
+- `unroute`: **Destructive operation** that deletes the tracks, arc tracks and vias of the given `nets`, and/or the primitives listed in `primitiveIds` (tracks, arc tracks, vias or fills, mixed), in one confirmed mutation. Without `nets` and `primitiveIds` it deletes **every** track, arc track and via on the board. Copper pours are not refilled.
 
-Returns `mutationId`, exact confirmation token `CONFIRM pcb:<action> <mutationId>`, and structured `preview` with baseline routing metrics, target scope, and expected changes. Previews expire after 5 minutes and require execution via `easyeda_confirmed_action`.
+Unroute deletes by id (`pcb_PrimitiveLine`, `pcb_PrimitiveArc`, `pcb_PrimitiveVia`, `pcb_PrimitiveFill` `.delete`, in chunks of 200), not through `pcb_Document.clearRouting`: in EasyEDA Pro 4.1.x `clearRouting` clears every route on the board by default (`"all"`), acts only on the selection for `"net"` and `"connection"`, and silently does nothing for any other value. The preview lists the counts per kind (`deletes`), the copper per net (`byNet`), sample ids, and warns about nets without copper. Unknown ids are refused at prepare. The confirm is refused when the copper on the nets (or the listed ids) changed since the preview. The readback reports `deleted`, `remaining`, `remainingIds` and `complete`; it fails with `readback_failed` only when nothing at all was deleted. For thousands of primitives, give `easyeda_confirmed_action` a longer `timeoutMs` (e.g. `300000`).
+
+Returns `mutationId`, exact confirmation token `CONFIRM pcb:<action> <mutationId>`, and structured `preview` with baseline routing metrics (autoroute) or delete counts (unroute), target scope, `on` (project and document), and expected changes. Previews expire after 5 minutes and require execution via `easyeda_confirmed_action`.
 
 **Parameters:**
 - **`action`** (`"autoroute" | "unroute"`, **required**): The routing operation to stage.
-- **`nets`** (`string[]`, _optional_): Explicit list of net names to route or unroute (e.g. `["GND", "VCC"]`). If omitted, targets all nets.
+- **`nets`** (`string[]`, _optional_): Explicit list of net names to route or unroute (e.g. `["GND", "VCC"]`). If omitted (and no `primitiveIds`), targets all nets.
+- **`primitiveIds`** (`string[]`, _optional_, unroute only): Ids of tracks, arc tracks, vias or fills to delete, from `easyeda_get_pcb_tracks` / `easyeda_get_pcb_vias`. Combined with `nets`, both are deleted.
 - **`ignoreNets`** (`string[]`, _optional_): List of net names to exclude from autorouting.
 - **`keepExistingRoutes`** (`boolean`, _optional_, default: `true`): Whether to preserve existing tracks during autorouting.
 - **`target`** (`object`, _optional_): Expected document target specification to assert against active canvas.
@@ -761,6 +764,7 @@ Lists and inspects copper tracks and traces on the active PCB layout with net, l
 - **`layer`** (`string | number`, _optional_): Filter tracks by placement layer name or ID (e.g. `1`, `"TopLayer"`, `2`, `"BottomLayer"`).
 - **`primitiveId`** (`string`, _optional_): Query a single track by its primitive ID.
 - **`limit`** (`number`, _optional_, default: `100`, max: `500`): Maximum number of tracks to return.
+- **`offset`** (`number`, _optional_, default: `0`): Skip this many matching tracks. The result has `offset` and `nextOffset` (the offset of the next page, `null` at the end), for boards with more than 500 tracks.
 - **`includeRaw`** (`boolean`, _optional_, default: `false`): Include raw underlying primitive data.
 - **`target`** (`object`, _optional_): Asserts execution against the expected active PCB document.
 - **`timeoutMs`** (`number`, _optional_, default: `30000`): RPC timeout in ms.
@@ -777,6 +781,7 @@ Lists and inspects vias on the active PCB layout with net, center coordinates (`
 - **`net`** (`string`, _optional_): Filter vias by connected electrical net name (e.g. `"GND"`, `"VCC"`).
 - **`primitiveId`** (`string`, _optional_): Query a single via by its primitive ID.
 - **`limit`** (`number`, _optional_, default: `100`, max: `500`): Maximum number of vias to return.
+- **`offset`** (`number`, _optional_, default: `0`): Skip this many matching vias. The result has `offset` and `nextOffset` (`null` at the end).
 - **`includeRaw`** (`boolean`, _optional_, default: `false`): Include raw underlying primitive data.
 - **`target`** (`object`, _optional_): Asserts execution against the expected active PCB document.
 - **`timeoutMs`** (`number`, _optional_, default: `30000`): RPC timeout in ms.

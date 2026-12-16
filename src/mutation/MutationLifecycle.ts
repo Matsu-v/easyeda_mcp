@@ -101,6 +101,7 @@ export class MutationLifecycle {
       requestedAfter: afterCopy,
       ...(changedKeys ? { changedKeys } : {}),
       scope: options.scope,
+      ...(describeTarget(targetCopy) ? { on: describeTarget(targetCopy) } : {}),
       ...(options.impact ? { impact: options.impact } : {})
     };
 
@@ -349,4 +350,18 @@ export class MutationLifecycle {
       documentSaved: false as const
     });
   }
+}
+
+/** "project PlantDock (4b46…) / document PCB1 (effd…)" from whatever identity fields are known. */
+export function describeTarget(target: Partial<DocumentIdentity> | undefined): string | undefined {
+  if (!target) return undefined;
+  const part = (label: string, name?: string, id?: string): string | undefined => {
+    if (!name && !id) return undefined;
+    return `${label} ${name ?? id}${name && id ? ` (${id})` : ""}`;
+  };
+  const parts = [
+    part("project", target.projectName, target.projectId),
+    part("document", target.documentName, target.documentId)
+  ].filter(Boolean);
+  return parts.length > 0 ? parts.join(" / ") : undefined;
 }

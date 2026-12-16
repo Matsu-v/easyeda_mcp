@@ -11,8 +11,16 @@ export function verifyProperties(actual: object, expected: object): void {
       );
     return a === b;
   };
+  /** Rotations are angles: EasyEDA reads -90 back as 270. */
+  const sameAngle = (a: unknown, b: unknown): boolean => {
+    if (typeof a !== "number" || typeof b !== "number" || !Number.isFinite(a) || !Number.isFinite(b)) return false;
+    const diff = (((a - b) % 360) + 360) % 360;
+    return diff <= 1e-6 || 360 - diff <= 1e-6;
+  };
   for (const [key, value] of Object.entries(expected)) {
-    if (value !== undefined && !equal((actual as Record<string, unknown>)[key], value)) {
+    const current = (actual as Record<string, unknown>)[key];
+    if (key === "rotation" && sameAngle(current, value)) continue;
+    if (value !== undefined && !equal(current, value)) {
       throw apiError(
         "write_readback_unknown",
         `Write readback mismatch for ${key}. Inspect the document before retrying.`

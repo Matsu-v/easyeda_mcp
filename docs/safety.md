@@ -2,6 +2,21 @@
 
 EasyEDA Pro MCP is **read-first by default**. Inspection, net tracing, schematic validation, editor navigation, and manufacturing exports never mutate your schematic or PCB.
 
+## Several Sessions on One Board
+
+One EasyEDA window and one bridge extension serve every MCP client. Re-importing or reloading the bridge extension, restarting EasyEDA, restarting the MCP server, or switching, opening or closing EasyEDA tabs interrupts every session that is using the bridge, and a mutation prepared on one tab is refused on another. Before any of these, check that no other session is working on the board and agree on the moment. The MCP server sends this rule to every client as its `instructions` at connect.
+
+Every mutation preview names its target in `on` (project and document, with ids), because a copied project keeps the document ids of its original.
+
+## EasyEDA API Pitfalls
+
+Behaviour of EasyEDA Pro 4.1.x (pro-api 0.3.99) that the bridge works around:
+
+- `pcb_Document.clearRouting(type)` clears every route on the board when `type` is `"all"`, its default; `"net"` and `"connection"` act on the current selection; any other value does nothing and still returns `true`. Unroute therefore deletes tracks, arc tracks and vias by id ([`easyeda_prepare_pcb_routing`](./tools.md#easyeda_prepare_pcb_routing)).
+- A delete call is all-or-nothing: one id that is not on the board makes the canvas throw, EasyEDA swallows the error, and nothing in that call is deleted. `pcb_PrimitiveLine.delete` still returns `true`; the via and fill wrappers throw "Cannot read properties of undefined (reading 'length')". The bridge sends only ids that exist and lets the readback decide.
+- Writes go only to the active PCB tab; with another tab in front the API returns null or `true` without changing anything.
+- Arc-shaped tracks are `pcb_PrimitiveArc`, separate from straight `pcb_PrimitiveLine` tracks.
+
 ## Tool Safety Tiers
 
 | Tier | Tools | Guarantee |

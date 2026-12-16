@@ -7,6 +7,7 @@ import { fetchPcbCopperZones, fetchPcbKeepouts } from "./pcbCopperKeepoutMutatio
 import { fetchPcbNetClasses, fetchPcbDifferentialPairs, fetchPcbLengthGroups } from "./pcbNetConstraintMutations.js";
 import { getBoardOutlineSummary } from "./pcbOutlineMutations.js";
 import { fetchLayoutSummary, fetchRoutingSummary } from "./pcbRoutingMutations.js";
+import { readDeletionBefore } from "./pcbPrimitiveDeletion.js";
 import { findComponentInSchematic } from "./schematicComponentMutations.js";
 import { findWireById } from "./schematicWireMutations.js";
 import { fetchSchematicPortsBusesReport } from "./schematicPortBusMutations.js";
@@ -70,6 +71,10 @@ export async function readMutationBefore(record: MutationRecord, api: () => Easy
           ? outline.segments.find((seg) => seg.primitiveId === op.primitiveId)
           : outline
       );
+    }
+    if (record.action === "unroute" && op.plan) {
+      const request = { nets: op.nets, primitiveIds: op.primitiveIds, allRouting: op.allRouting };
+      return project(await readDeletionBefore(eda, request, op.plan));
     }
     if (["autoroute", "unroute"].includes(record.action)) return project(await fetchRoutingSummary(api));
     if (record.action === "autolayout") return project(await fetchLayoutSummary(api));

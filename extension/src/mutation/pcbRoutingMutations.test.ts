@@ -114,21 +114,6 @@ describe("PCB Native Layout & Routing Mutations", () => {
       });
     });
 
-    it("prepares destructive unroute mutation", async () => {
-      const api = mockPcbApi();
-      const prepared = (await preparePcbRoutingMutation(api, {
-        action: "unroute"
-      })) as Record<string, any>;
-
-      expect(prepared.confirmation).toBe(`CONFIRM pcb:unroute ${prepared.mutationId}`);
-      expect(prepared.action).toBe("unroute");
-      expect(prepared.preview.impact).toMatch(/DESTRUCTIVE/);
-      expect(prepared.preview).toMatchObject({
-        before: { totalNets: 4, routedNets: 2 },
-        requestedAfter: { action: "unroute", clearedRoutes: true }
-      });
-    });
-
     it("rejects non-PCB document targets", async () => {
       const api = () => ({
         dmt_SelectControl: {
@@ -189,48 +174,6 @@ describe("PCB Native Layout & Routing Mutations", () => {
         totalNets: 2,
         routedNets: 2,
         completionPercent: 100,
-        verified: true
-      });
-    });
-
-    it("executes destructive unroute and verifies readback", async () => {
-      let unroutedState = false;
-      const unRouteMock = vi.fn(async () => {
-        unroutedState = true;
-      });
-
-      const api = () => ({
-        pcb_Document: {
-          unRoute: unRouteMock
-        },
-        dmt_SelectControl: {
-          getCurrentDocumentInfo: vi.fn(async () => ({
-            uuid: "pcb-doc-1",
-            documentType: 3
-          }))
-        },
-        pcb_Net: {
-          getAllNetsName: vi.fn(async () => ["GND", "VCC"]),
-          getAllNets: vi.fn(async () => [
-            { name: "GND", isRouted: !unroutedState },
-            { name: "VCC", isRouted: !unroutedState }
-          ])
-        }
-      });
-
-      const result = await executePcbRoutingMutation(api, {
-        action: "unroute"
-      });
-
-      expect(result.executed).toBe(true);
-      expect(unRouteMock).toHaveBeenCalled();
-      expect(result.readback).toMatchObject({
-        method: "native",
-        unrouted: true,
-        totalNets: 2,
-        routedNets: 0,
-        unroutedNets: 2,
-        completionPercent: 0,
         verified: true
       });
     });
@@ -321,54 +264,6 @@ describe("PCB Native Layout & Routing Mutations", () => {
 
       expect(nativeResult.method).toBe("native");
       expect(nativeRouteMock).toHaveBeenCalled();
-    });
-
-    it("executes staged unroute via confirmed_action mutation", async () => {
-      let isUnrouted = false;
-      const api = () => ({
-        dmt_SelectControl: {
-          getCurrentDocumentInfo: vi.fn(async () => ({
-            uuid: "pcb-doc-1",
-            documentType: 3
-          }))
-        },
-        pcb_Document: {
-          unRoute: vi.fn(async () => {
-            isUnrouted = true;
-          })
-        },
-        pcb_Net: {
-          getAllNetsName: vi.fn(async () => ["GND", "VCC"]),
-          getAllNets: vi.fn(async () => [
-            { name: "GND", isRouted: !isUnrouted },
-            { name: "VCC", isRouted: !isUnrouted }
-          ])
-        }
-      });
-
-      const prepared = (await preparePcbRoutingMutation(api, {
-        action: "unroute"
-      })) as Record<string, any>;
-
-      const actionHandlers = createActionHandlers(api, new DrcRules(api));
-      const confirmed = (await actionHandlers.confirmedAction({
-        action: "mutation",
-        confirmation: prepared.confirmation as string,
-        params: {
-          mutationId: prepared.mutationId as string
-        }
-      })) as Record<string, any>;
-
-      expect(confirmed.status).toBe("applied");
-      expect(confirmed.domain).toBe("pcb");
-      expect(confirmed.action).toBe("unroute");
-      expect(confirmed.after).toMatchObject({
-        method: "native",
-        unrouted: true,
-        routedNets: 0,
-        unroutedNets: 2,
-        verified: true
-      });
     });
   });
 });

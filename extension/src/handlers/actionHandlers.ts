@@ -221,19 +221,14 @@ export function createActionHandlers(
     }
 
     if (action === "unroute") {
-      const unrouteFn = eda.pcb_Document?.unRoute ?? eda.pcb_Document?.unroute ?? eda.pcb_Document?.clearRouting;
-      if (!unrouteFn) {
-        ensureApi("pcb_Document", "unRoute", eda);
-      }
-      await unrouteFn.call(eda.pcb_Document, params.params ?? {});
-      const routingStatus = await fetchRoutingSummary(api);
-      return {
-        action: "unroute",
-        method: "native",
-        unrouted: true,
-        routingStatus,
-        target: extractDocumentIdentity(documentInfo)
-      };
+      // pcb_Document.clearRouting cannot target nets: "all" (its default) clears every route on the board, "net" and
+      // "connection" act on the selection, and anything else silently does nothing. Unroute goes through the
+      // prepared, previewed and verified mutation instead.
+      throw apiError(
+        "use_prepared_mutation",
+        "Direct 'unroute' is not supported. Use easyeda_prepare_pcb_routing with action 'unroute' and nets or primitiveIds, " +
+          "then confirm it with action 'mutation'. It deletes the tracks, arc tracks and vias by id and verifies the result."
+      );
     }
 
     if (action === "importAutoRouteFile") {

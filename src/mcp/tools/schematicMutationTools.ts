@@ -94,11 +94,12 @@ export function registerSchematicMutationTools(server: McpServer, bridge: Editor
 
         const mutationId = String(result.mutationId ?? "");
         const confirmation = String(result.confirmation ?? "");
-        const preview = (result.preview as { impact?: string; scope?: string }) ?? {};
+        const preview = (result.preview as { impact?: string; scope?: string; on?: string }) ?? {};
         const summary = [
           `Prepared schematic component mutation '${action}':`,
           `Impact: ${preview.impact ?? "none"}`,
           `Scope: ${preview.scope ?? "active document"}`,
+          ...(preview.on ? [`On: ${preview.on}`] : []),
           `Confirmation phrase required: "${confirmation}"`,
           `Review the preview and run easyeda_confirmed_action with action="mutation", params={ mutationId: "${mutationId}" }, and the exact confirmation string.`
         ].join("\n");
@@ -180,11 +181,12 @@ export function registerSchematicMutationTools(server: McpServer, bridge: Editor
 
         const mutationId = String(result.mutationId ?? "");
         const confirmation = String(result.confirmation ?? "");
-        const preview = (result.preview as { impact?: string; scope?: string }) ?? {};
+        const preview = (result.preview as { impact?: string; scope?: string; on?: string }) ?? {};
         const summary = [
           `Prepared schematic wire mutation '${action}':`,
           `Impact: ${preview.impact ?? "none"}`,
           `Scope: ${preview.scope ?? "active document"}`,
+          ...(preview.on ? [`On: ${preview.on}`] : []),
           `Confirmation phrase required: "${confirmation}"`,
           `Review the preview and run easyeda_confirmed_action with action="mutation", params={ mutationId: "${mutationId}" }, and the exact confirmation string.`
         ].join("\n");
@@ -244,11 +246,12 @@ export function registerSchematicMutationTools(server: McpServer, bridge: Editor
 
         const mutationId = String(result.mutationId ?? "");
         const confirmation = String(result.confirmation ?? "");
-        const preview = (result.preview as { impact?: string; scope?: string }) ?? {};
+        const preview = (result.preview as { impact?: string; scope?: string; on?: string }) ?? {};
         const summary = [
           `Prepared schematic port mutation '${action}':`,
           `Impact: ${preview.impact ?? "none"}`,
           `Scope: ${preview.scope ?? "active document"}`,
+          ...(preview.on ? [`On: ${preview.on}`] : []),
           `Confirmation phrase required: "${confirmation}"`,
           `Review the preview and run easyeda_confirmed_action with action="mutation", params={ mutationId: "${mutationId}" }, and the exact confirmation string.`
         ].join("\n");
@@ -339,11 +342,12 @@ export function registerSchematicMutationTools(server: McpServer, bridge: Editor
 
         const mutationId = String(result.mutationId ?? "");
         const confirmation = String(result.confirmation ?? "");
-        const preview = (result.preview as { impact?: string; scope?: string }) ?? {};
+        const preview = (result.preview as { impact?: string; scope?: string; on?: string }) ?? {};
         const summary = [
           `Prepared schematic bus mutation '${action}':`,
           `Impact: ${preview.impact ?? "none"}`,
           `Scope: ${preview.scope ?? "active document"}`,
+          ...(preview.on ? [`On: ${preview.on}`] : []),
           `Confirmation phrase required: "${confirmation}"`,
           `Review the preview and run easyeda_confirmed_action with action="mutation", params={ mutationId: "${mutationId}" }, and the exact confirmation string.`
         ].join("\n");
@@ -404,11 +408,12 @@ export function registerSchematicMutationTools(server: McpServer, bridge: Editor
 
         const mutationId = String(result.mutationId ?? "");
         const confirmation = String(result.confirmation ?? "");
-        const preview = (result.preview as { impact?: string; scope?: string }) ?? {};
+        const preview = (result.preview as { impact?: string; scope?: string; on?: string }) ?? {};
         const summary = [
           `Prepared schematic-PCB sync mutation '${action}':`,
           `Impact: ${preview.impact ?? "none"}`,
           `Scope: ${preview.scope ?? "project"}`,
+          ...(preview.on ? [`On: ${preview.on}`] : []),
           `Confirmation phrase required: "${confirmation}"`,
           `Review the preview and run easyeda_confirmed_action with action="mutation", params={ mutationId: "${mutationId}" }, and the exact confirmation string.`
         ].join("\n");
