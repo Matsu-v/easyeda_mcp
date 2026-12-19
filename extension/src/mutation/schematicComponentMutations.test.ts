@@ -298,4 +298,160 @@ describe("Schematic Component Mutations", () => {
       expect(components).toHaveLength(0);
     });
   });
+
+  // Seen in PlantDock V4: C32 on page USB-C and a CGND net flag on page Ethernet both carried primitive id e156.
+  describe("page-local primitive ids", () => {
+    type Page = "usbC" | "ethernet";
+
+    function twoPageSchematic() {
+      const pages: Record<Page, Array<Record<string, any>>> = {
+        ethernet: [
+          { primitiveId: "e156", designator: "", name: "CGND", componentType: "netflag", x: 900, y: 900 },
+          { primitiveId: "e200", designator: "U7", x: 400, y: 400, value: "W5500" }
+        ],
+        usbC: [{ primitiveId: "e156", designator: "C32", x: 100, y: 200, value: "100nF" }]
+      };
+      const state = { active: "usbC" as Page };
+      const onActivePage = (id: string) => pages[state.active].find((component) => component.primitiveId === id);
+      const component = {
+        // Like EasyEDA: every loaded page when asked, and the other page happens to come first.
+        getAll: vi.fn(async (_type?: unknown, allSchematicPages?: boolean) =>
+          allSchematicPages ? [...pages.ethernet, ...pages.usbC] : pages[state.active]
+        ),
+        modify: vi.fn(async (id: string, props: Record<string, unknown>) => {
+          Object.assign(onActivePage(id) ?? {}, props);
+        }),
+        delete: vi.fn(async (ids: string[]) => {
+          pages[state.active] = pages[state.active].filter((item) => !ids.includes(item.primitiveId));
+        })
+      };
+      const api = () => ({
+        dmt_SelectControl: {
+          getCurrentDocumentInfo: vi.fn(async () => ({ uuid: "sch-doc-1", name: "PlantDock", documentType: 1 }))
+        },
+        sch_PrimitiveComponent: component
+      });
+      const apply = async (prep: Record<string, unknown>) =>
+        (await createActionHandlers(api, new DrcRules(api)).confirmedAction({
+          action: "mutation",
+          confirmation: prep.confirmation,
+          params: { mutationId: prep.mutationId }
+        })) as any;
+      return { pages, state, component, api, apply };
+    }
+
+    it("resolves a shared id to the component on the active page", async () => {
+      const { api, state } = twoPageSchematic();
+
+      expect(await findComponentInSchematic(api, "e156")).toMatchObject({ designator: "C32", value: "100nF" });
+      expect(await findComponentInSchematic(api, "c32")).toMatchObject({ primitiveId: "e156", x: 100 });
+
+      state.active = "ethernet";
+      expect((await findComponentInSchematic(api, "e156")).raw).toMatchObject({ name: "CGND" });
+    });
+
+    it("prefers a primitive id over a designator with the same text", async () => {
+      const api = () => ({
+        sch_PrimitiveComponent: {
+          getAll: vi.fn(async () => [
+            { primitiveId: "e1", designator: "e2", x: 1, y: 1 },
+            { primitiveId: "e2", designator: "R2", x: 2, y: 2 }
+          ])
+        }
+      });
+
+      expect((await findComponentInSchematic(api, "e2")).designator).toBe("R2");
+    });
+
+    it("updates the active-page component and reads it back, not the other page's primitive", async () => {
+      const { api, apply, pages, component } = twoPageSchematic();
+
+      const prep = await prepareSchematicComponentMutation(api, { action: "update", component: "C32", value: "1uF" });
+      expect(prep.preview).toMatchObject({ before: { designator: "C32", value: "100nF" } });
+
+      const res = await apply(prep);
+
+      expect(res.status).toBe("applied");
+      expect(res.after).toMatchObject({ primitiveId: "e156", designator: "C32", properties: { value: "1uF" } });
+      expect(component.modify).toHaveBeenCalledWith("e156", { value: "1uF" });
+      expect(pages.usbC[0].value).toBe("1uF");
+      expect(pages.ethernet[0]).toEqual({
+        primitiveId: "e156",
+        designator: "",
+        name: "CGND",
+        componentType: "netflag",
+        x: 900,
+        y: 900
+      });
+    });
+
+    it("moves the active-page component and verifies its own position", async () => {
+      const { api, apply, pages } = twoPageSchematic();
+
+      const res = await apply(
+        await prepareSchematicComponentMutation(api, { action: "move", component: "e156", dx: 10, dy: 0 })
+      );
+
+      expect(res.status).toBe("applied");
+      expect(res.after).toMatchObject({ designator: "C32", x: 110, y: 200, verified: true });
+      expect(pages.ethernet[0]).toMatchObject({ x: 900, y: 900 });
+    });
+
+    it("verifies a delete although another page still has a primitive with that id", async () => {
+      const { api, apply, pages } = twoPageSchematic();
+
+      const res = await apply(await prepareSchematicComponentMutation(api, { action: "delete", component: "C32" }));
+
+      expect(res.status).toBe("applied");
+      expect(res.after).toMatchObject({ primitiveId: "e156", designator: "C32", deleted: true, verified: true });
+      expect(pages.usbC).toHaveLength(0);
+      expect(pages.ethernet).toHaveLength(2);
+    });
+
+    it("refuses a component whose designator is only on another page", async () => {
+      const { api } = twoPageSchematic();
+
+      const lookup = findComponentInSchematic(api, "U7");
+      await expect(lookup).rejects.toMatchObject({ code: "component_on_other_page" });
+      await expect(lookup).rejects.toThrow(/"U7" is on another page of this schematic, not on the active page/);
+
+      for (const action of ["move", "update", "delete"]) {
+        await expect(
+          prepareSchematicComponentMutation(api, { action, component: "U7", dx: 1, dy: 1, value: "x" })
+        ).rejects.toMatchObject({ code: "component_on_other_page" });
+      }
+    });
+
+    it("says that an id found only on another page can be a different object", async () => {
+      const { api } = twoPageSchematic();
+
+      const lookup = findComponentInSchematic(api, "e200");
+      await expect(lookup).rejects.toMatchObject({ code: "component_on_other_page" });
+      await expect(lookup).rejects.toThrow(/primitive ids are only unique within one page/);
+      await expect(findComponentInSchematic(api, "R404")).rejects.toMatchObject({ code: "component_not_found" });
+    });
+
+    it("blocks the write as stale when the previewed component left the active page", async () => {
+      const { api, apply, pages, component } = twoPageSchematic();
+      const prep = await prepareSchematicComponentMutation(api, { action: "update", component: "C32", value: "1uF" });
+
+      pages.usbC = [];
+
+      await expect(apply(prep)).rejects.toMatchObject({ code: "stale_mutation" });
+      expect(component.modify).not.toHaveBeenCalled();
+      expect(pages.ethernet[0].value).toBeUndefined();
+    });
+
+    it("fails the readback when the written component is not on the active page", async () => {
+      const { api, pages, component } = twoPageSchematic();
+      const prep = await prepareSchematicComponentMutation(api, { action: "update", component: "C32", value: "1uF" });
+      component.modify.mockImplementationOnce(async () => {
+        pages.usbC = [];
+      });
+
+      await expect(
+        executeSchematicComponentMutation(extensionMutations.get(String(prep.mutationId)), api)
+      ).rejects.toMatchObject({ code: "readback_verification_failed" });
+    });
+  });
 });

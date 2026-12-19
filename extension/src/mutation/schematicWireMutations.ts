@@ -54,7 +54,9 @@ export async function findTouchingConnections(
   const touching: Array<{ component: string; pin: string; net?: string; x: number; y: number }> = [];
   if (!eda.sch_PrimitiveComponent?.getAll) return touching;
 
-  const components = toArray(await optionalCall(() => eda.sch_PrimitiveComponent.getAll(undefined, true)));
+  // Active page only: pins of another page can sit at the same coordinates, and getAllPinsByPrimitiveId
+  // resolves a page-local id on the active page.
+  const components = toArray(await optionalCall(() => eda.sch_PrimitiveComponent.getAll(undefined, false)));
 
   for (const comp of components) {
     if (!isRecord(comp)) continue;

@@ -8,7 +8,7 @@ import { fetchPcbNetClasses, fetchPcbDifferentialPairs, fetchPcbLengthGroups } f
 import { getBoardOutlineSummary } from "./pcbOutlineMutations.js";
 import { fetchLayoutSummary, fetchRoutingSummary } from "./pcbRoutingMutations.js";
 import { readDeletionBefore } from "./pcbPrimitiveDeletion.js";
-import { findComponentInSchematic } from "./schematicComponentMutations.js";
+import { findComponentOnActivePage } from "./schematicComponentMutations.js";
 import { findWireById } from "./schematicWireMutations.js";
 import { fetchSchematicPortsBusesReport } from "./schematicPortBusMutations.js";
 import { compareSchematicPcb } from "./schematicPcbSyncMutations.js";
@@ -99,8 +99,10 @@ export async function readMutationBefore(record: MutationRecord, api: () => Easy
     )
       return before;
     if (["moveComponent", "updateComponent", "deleteComponent"].includes(record.action)) {
-      const comp = await findComponentInSchematic(api, op.primitiveId);
-      return project({ ...comp.raw, ...comp });
+      // The previewed component, by its page-local id on the active page: never another page's primitive
+      // that happens to carry the same id.
+      const comp = await findComponentOnActivePage(api, op.primitiveId);
+      return project(comp && comp.primitiveId === op.primitiveId ? { ...comp.raw, ...comp } : undefined);
     }
     if (["modifyWire", "deleteWire"].includes(record.action)) {
       return project({ ...(await findWireById(api, op.wireId)), wireId: op.wireId });

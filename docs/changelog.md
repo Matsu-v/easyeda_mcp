@@ -4,7 +4,14 @@ All notable changes to the EasyEDA Pro MCP server and browser extension are docu
 
 For packaged `.eext` and `.mcpb` downloads and checksums, see [GitHub Releases](https://github.com/VLab-Software/easyeda_mcp/releases).
 
-## Unreleased (Extension `0.5.11`)
+## Unreleased (Extension `0.5.12`)
+
+### Schematic components on the active page
+
+- fix(schematic): moving, updating or deleting a schematic component could be refused with `stale_mutation` for no visible reason. Schematic primitive ids such as `e156` are only unique within one page, and the component lookup read every loaded page, so the stale check and the readback could pick another page's primitive with the same id (seen with a capacitor on one page and a net flag on another). Prepare, the stale check, the write and the readback now all use the component on the active schematic page, which is the page EasyEDA's `modify` and `delete` act on. A primitive id is matched before a designator
+- fix(schematic): a component whose designator is only on another page is refused at prepare with `component_on_other_page` and the advice to open that page, instead of a preview for a write that would act on the active page. An id found only on another page gets the same error, with the note that it can be a different object
+- fix(schematic): a delete is verified on the active page, so a primitive with the same id on another page no longer makes it look as if the component still exists
+- fix(schematic): the `affectedConnections` of a wire or net-label write list pins of the active page only; pins of another page at the same coordinates were reported before
 
 ### Unroute, batch delete and paging
 

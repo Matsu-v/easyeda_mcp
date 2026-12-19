@@ -19,43 +19,95 @@ export type ResolvedComponent = {
   raw: Record<string, unknown>;
 };
 
-export async function findComponentInSchematic(api: () => EasyEdaApi, identifier: string): Promise<ResolvedComponent> {
+function resolveComponent(nativeRaw: unknown): ResolvedComponent | undefined {
+  if (!isRecord(nativeRaw)) return undefined;
+  const raw = portState(nativeRaw);
+  return {
+    primitiveId: String(raw.primitiveId ?? raw.id ?? raw.uuid ?? "").trim(),
+    designator: String(raw.designator ?? raw.name ?? raw.displayName ?? raw.prefix ?? "").trim(),
+    value: (raw.value ?? raw.comment ?? raw.title) ? String(raw.value ?? raw.comment ?? raw.title) : undefined,
+    footprint: (raw.footprint ?? raw.package) ? String(raw.footprint ?? raw.package) : undefined,
+    x: numeric(raw.x) ?? 0,
+    y: numeric(raw.y) ?? 0,
+    rotation: numeric(raw.rotation),
+    mirror: typeof raw.mirror === "boolean" ? raw.mirror : undefined,
+    raw
+  };
+}
+
+/** A primitive id wins over a designator, so an id never resolves to a component that merely carries that name. */
+function matchComponent(
+  rawComponents: unknown[],
+  identifier: string
+): { component: ResolvedComponent; by: "primitiveId" | "designator" } | undefined {
+  const trimmed = identifier.trim();
+  if (!trimmed) return undefined;
+  const upper = trimmed.toUpperCase();
+  const components = rawComponents.flatMap((raw) => resolveComponent(raw) ?? []);
+  const byId = components.find((component) => component.primitiveId === trimmed);
+  if (byId) return { component: byId, by: "primitiveId" };
+  const byDesignator = components.find((component) => component.designator.toUpperCase() === upper);
+  return byDesignator ? { component: byDesignator, by: "designator" } : undefined;
+}
+
+/**
+ * Looks a component up on the active schematic page only.
+ *
+ * Schematic primitive ids such as "e156" are unique within one page, not within the schematic, and the native
+ * modify/delete calls act on the active page. A lookup across all loaded pages can therefore return another
+ * page's primitive that happens to carry the same id.
+ */
+export async function findComponentOnActivePage(
+  api: () => EasyEdaApi,
+  identifier: string
+): Promise<ResolvedComponent | undefined> {
   const eda = api();
   ensureApi("sch_PrimitiveComponent", "getAll", eda);
-  const rawComponents = toArray(await eda.sch_PrimitiveComponent.getAll(undefined, true));
+  return matchComponent(toArray(await eda.sch_PrimitiveComponent.getAll(undefined, false)), identifier)?.component;
+}
 
-  const trimmed = identifier.trim();
-  const upper = trimmed.toUpperCase();
+/** Resolves a component on the active schematic page; other pages are read only to explain a miss. */
+export async function findComponentInSchematic(api: () => EasyEdaApi, identifier: string): Promise<ResolvedComponent> {
+  const onActivePage = await findComponentOnActivePage(api, identifier);
+  if (onActivePage) return onActivePage;
 
-  for (const nativeRaw of rawComponents) {
-    const raw = portState(nativeRaw);
-    if (!isRecord(raw)) continue;
-    const primitiveId = String(raw.primitiveId ?? raw.id ?? raw.uuid ?? "").trim();
-    const designator = String(raw.designator ?? raw.name ?? raw.displayName ?? raw.prefix ?? "").trim();
-
-    if (primitiveId === trimmed || designator.toUpperCase() === upper) {
-      const x = numeric(raw.x) ?? 0;
-      const y = numeric(raw.y) ?? 0;
-      const value = (raw.value ?? raw.comment ?? raw.title) ? String(raw.value ?? raw.comment ?? raw.title) : undefined;
-      const footprint = (raw.footprint ?? raw.package) ? String(raw.footprint ?? raw.package) : undefined;
-      const rotation = numeric(raw.rotation);
-      const mirror = typeof raw.mirror === "boolean" ? raw.mirror : undefined;
-
-      return {
-        primitiveId,
-        designator,
-        value,
-        footprint,
-        x,
-        y,
-        rotation,
-        mirror,
-        raw
-      };
-    }
+  const eda = api();
+  const elsewhere = matchComponent(
+    toArray(await optionalCall(() => eda.sch_PrimitiveComponent.getAll(undefined, true))),
+    identifier
+  );
+  if (elsewhere?.by === "designator") {
+    throw apiError(
+      "component_on_other_page",
+      `Schematic component "${elsewhere.component.designator}" is on another page of this schematic, not on the active page. ` +
+        "EasyEDA changes only the active page: open the page that holds the component and prepare the change again."
+    );
+  }
+  if (elsewhere) {
+    throw apiError(
+      "component_on_other_page",
+      `No schematic component with primitive id "${identifier.trim()}" is on the active page. ` +
+        "Another page has a primitive with this id, but primitive ids are only unique within one page, so it can be a different object. " +
+        "Open the page that holds the component and look it up again by designator."
+    );
   }
 
-  throw apiError("component_not_found", `Schematic component "${identifier}" was not found in the active schematic.`);
+  throw apiError(
+    "component_not_found",
+    `Schematic component "${identifier}" was not found on the active schematic page.`
+  );
+}
+
+/** Reads a written component back by id from the active page, the page the native write acted on. */
+async function readBackComponent(api: () => EasyEdaApi, primitiveId: string): Promise<ResolvedComponent> {
+  const component = await findComponentOnActivePage(api, primitiveId);
+  if (component?.primitiveId !== primitiveId) {
+    throw apiError(
+      "readback_verification_failed",
+      `Component ${primitiveId} is not on the active schematic page after the write.`
+    );
+  }
+  return component;
 }
 
 export async function prepareSchematicComponentMutation(
@@ -482,7 +534,7 @@ export async function executeSchematicComponentMutation(
     await eda.sch_PrimitiveComponent.modify(op.primitiveId, { x: op.toX, y: op.toY });
 
     // Readback verification
-    const readback = await findComponentInSchematic(api, op.primitiveId);
+    const readback = await readBackComponent(api, op.primitiveId);
     const verified = readback.x === op.toX && readback.y === op.toY;
     if (!verified) {
       throw apiError(
@@ -508,7 +560,7 @@ export async function executeSchematicComponentMutation(
     await eda.sch_PrimitiveComponent.modify(op.primitiveId, op.properties);
 
     // Readback verification
-    const readback = await findComponentInSchematic(api, op.primitiveId);
+    const readback = await readBackComponent(api, op.primitiveId);
     verifyProperties({ ...readback.raw, ...readback }, op.properties);
 
     return {
@@ -531,17 +583,10 @@ export async function executeSchematicComponentMutation(
     ensureApi("sch_PrimitiveComponent", "delete", eda);
     await eda.sch_PrimitiveComponent.delete([op.primitiveId]);
 
-    // Readback verification: ensure primitive no longer exists
-    let exists: boolean;
-    try {
-      await findComponentInSchematic(api, op.primitiveId);
-      exists = true;
-    } catch (error) {
-      if ((error as { code?: string })?.code !== "component_not_found") throw error;
-      exists = false;
-    }
-
-    if (exists) {
+    // Readback verification: the primitive is gone from the active page. Another page may still hold an
+    // unrelated primitive with the same page-local id, which says nothing about this delete.
+    const remaining = await findComponentOnActivePage(api, op.primitiveId);
+    if (remaining?.primitiveId === op.primitiveId) {
       throw apiError("readback_verification_failed", `Component ${op.primitiveId} still exists after delete call.`);
     }
 

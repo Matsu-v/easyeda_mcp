@@ -72,6 +72,26 @@ describe("Schematic Wire & Net Label Mutations", () => {
         y: 200
       });
     });
+
+    it("ignores pins of another page, even when a component there shares the id", async () => {
+      const activePage = [{ primitiveId: "e156", designator: "C32" }];
+      const otherPage = [{ primitiveId: "e156", designator: "J9" }];
+      const getAll = vi.fn(async (_type?: unknown, allSchematicPages?: boolean) =>
+        allSchematicPages ? [...otherPage, ...activePage] : activePage
+      );
+      const api = () => ({
+        sch_PrimitiveComponent: {
+          getAll,
+          // Like EasyEDA: a page-local id resolves on the active page.
+          getAllPinsByPrimitiveId: vi.fn(async () => [{ name: "1", x: 100, y: 200, net: "VBUS" }])
+        }
+      });
+
+      const touching = await findTouchingConnections(api, [{ x: 100, y: 200 }]);
+
+      expect(getAll).toHaveBeenCalledWith(undefined, false);
+      expect(touching).toEqual([{ component: "C32", pin: "1", net: "VBUS", x: 100, y: 200 }]);
+    });
   });
 
   describe("findWireById", () => {
